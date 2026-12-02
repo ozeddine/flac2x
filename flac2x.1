@@ -1,0 +1,303 @@
+.TH FLAC2X 1 "2026-12-02" "flac2x 0.1.0" "User Commands"
+.SH NAME
+flac2x \- parallel FLAC transcoder, hi-res downsampler, and BitTorrent builder
+.SH SYNOPSIS
+.B flac2x
+.RI [ OPTIONS ]
+.B \-f
+.IR FORMATS
+.IR INPUT_DIR " [" INPUT_DIR " ...]"
+.br
+.B flac2x
+.B \-\-list\-presets
+.br
+.B flac2x
+.B \-\-init\-config
+.RB [ \-\-overwrite ]
+.SH DESCRIPTION
+.B flac2x
+recursively scans one or more input directories containing FLAC audio files,
+transcodes them into target formats in parallel across all CPU cores,
+optionally copies accompanying non-audio files, and optionally creates
+.I .torrent
+files for the results.
+.PP
+Unlike legacy shell-piped transcoders,
+.B flac2x
+requires only
+.BR ffmpeg (1)
+externally.
+It parses FLAC
+.B STREAMINFO
+headers natively to detect sample rate and bit depth, decodes each source FLAC
+once per track while fanning out to all requested output formats in a single
+.B ffmpeg
+pass, writes atomically via temporary files, copies extra files using
+copy-on-write reflinks where supported, and hashes BitTorrent pieces in parallel
+in pure Rust.
+.SH OPTIONS
+.SS Format & Output
+.TP
+.BI \-f\  FORMATS \fR,\ \fB\-\-format\  FORMATS
+Comma-separated or repeatable list of target format presets
+(e.g.
+.BR \-f\ v0,opus,flac16 ).
+Built-in presets are
+.BR v0 ,
+.BR 320 ,
+.BR v2 ,
+.BR v8 ,
+.BR opus ,
+.BR aac ,
+.BR alac ,
+.BR flac16 ,
+and
+.BR flac .
+Additional presets may be defined in
+.IR config.toml .
+.TP
+.BI \-o\  DIR \fR,\ \fB\-\-output\  DIR
+Root output directory for transcoded album directories.
+Defaults to the configured default or the current working directory.
+.TP
+.BI \-O\  DIR \fR,\ \fB\-\-torrent\-dir\  DIR
+Independent output directory for generated
+.I .torrent
+files.
+Defaults to
+.BR \-\-output .
+.TP
+.BI \-j\  N \fR,\ \fB\-\-jobs\  N
+Number of parallel worker threads across the global work-stealing pool.
+Defaults to the logical CPU count.
+.TP
+.BR \-w \fR,\ \fB\-\-overwrite
+Overwrite existing transcoded audio files, copied extra files, or config files
+(when paired with
+.BR \-\-init\-config ).
+.SS Hi-Res Downsampling & Dithering
+.TP
+.B \-\-downsample
+Enable smart hi-res downsampling and dithering for the
+.B flac
+preset.
+Always enabled for
+.BR flac16 .
+Files already at 16-bit and <= 48 kHz are copied directly without re-encoding.
+.TP
+.B \-\-force\-44k
+Force 44.1 kHz output when downsampling instead of integer-multiple 48 kHz for
+96 kHz / 192 kHz sources.
+.TP
+.BI \-\-dither\  METHOD
+Select the dithering algorithm applied when reducing bit depth to 16-bit.
+Valid values:
+.B triangular
+(default),
+.BR triangular_hp ,
+.BR shibata ,
+.BR lipshitz ,
+and
+.BR none .
+.SS Extra-File Filtering
+.TP
+.B \-\-no\-other
+Do not copy non-audio files (artwork, logs, cues, scans, etc.).
+.TP
+.B \-\-no\-log
+Do not copy
+.I *.log
+files.
+.TP
+.B \-\-no\-cue
+Do not copy
+.I *.cue
+files.
+.TP
+.B \-\-no\-dots
+Do not copy hidden dotfiles or dot-directories (e.g.
+.IR .DS_Store ).
+Enabled by default in configuration.
+.SS BitTorrent Creation (Tracker-Agnostic)
+.TP
+.BI \-t\  URL \fR,\ \fB\-\-tracker\  URL
+Tracker announce URL.
+May be repeated to populate
+.B announce\-list
+for multi-tracker torrents.
+If omitted and no
+.B \-\-tracker\-profile
+is active, no torrents are created.
+.TP
+.BI \-\-tracker\-profile\  NAME
+Load announce URLs and torrent flags from a named
+.BI [trackers. NAME ]
+profile in
+.IR config.toml .
+Explicit CLI flags override profile values.
+.TP
+.B \-\-private
+Set
+.B private=1
+in the torrent
+.B info
+dictionary.
+.TP
+.BI \-\-source\  TAG
+Write a
+.B source
+string into the torrent
+.B info
+dictionary.
+.TP
+.BI \-\-piece\-size\  KIB
+Explicit piece length in KiB (must be a power of two >= 16).
+When omitted, automatically selects a power of two between 256 KiB and 16 MiB
+targeting <= 1500 pieces.
+.TP
+.B \-\-no\-date
+Omit the
+.B creation date
+field from generated
+.I .torrent
+files.
+.TP
+.B \-\-original
+Also create a
+.I .torrent
+for each original input FLAC directory.
+.TP
+.B \-\-no\-torrent
+Disable torrent creation even when a tracker or tracker profile is specified.
+.SS General & Diagnostics
+.TP
+.B \-\-ignore\-empty
+Skip input directories containing no
+.I .flac
+files instead of exiting with an error.
+.TP
+.BI \-\-config\  PATH
+Load configuration from an explicit TOML file instead of the default path.
+.TP
+.B \-\-init\-config
+Write a documented starter
+.I config.toml
+to the default configuration path and exit.
+.TP
+.B \-\-list\-presets
+Display detected
+.B ffmpeg
+version, resampler backend
+.RB ( soxr
+or Kaiser
+.BR swr ),
+available presets with their resolved codecs, and configured tracker profiles.
+.TP
+.B \-\-dry\-run
+Print planned output directories, per-track resampling/copy decisions, and
+torrent paths without modifying any files.
+.TP
+.BR \-v \fR,\ \fB\-\-verbose
+Print executed
+.B ffmpeg
+command lines and torrent piece statistics to stderr.
+.TP
+.BR \-q \fR,\ \fB\-\-quiet
+Suppress progress bar and summary output.
+.TP
+.BR \-h \fR,\ \fB\-\-help
+Print usage summary and exit.
+.TP
+.BR \-V \fR,\ \fB\-\-version
+Print version information and exit.
+.SH SMART DOWNSAMPLING
+When targeting 16-bit lossless output
+.RB ( flac16 ,
+or
+.B flac
+with
+.BR \-\-downsample ):
+.IP \(bu 2
+Sources already at 16-bit and <= 48 kHz (unless
+.B \-\-force\-44k
+is set on 48 kHz audio) are copied directly via reflink without re-encoding.
+.IP \(bu 2
+Sources at 96 kHz or 192 kHz downsample by exact integer division to 48 kHz (or
+44.1 kHz with
+.BR \-\-force\-44k ).
+.IP \(bu 2
+Sources at 88.2 kHz or 176.4 kHz downsample by integer division to 44.1 kHz.
+.IP \(bu 2
+Lossy targets
+.RB ( v0 ,
+.BR 320 ,
+.BR v2 ,
+.BR opus ,
+.BR aac )
+receive full bit-depth precision without unnecessary 16-bit truncation and only
+resample when the source exceeds the codec's maximum supported sample rate.
+.SH CONFIGURATION
+By default,
+.B flac2x
+loads optional user configuration from:
+.PP
+.RS
+.I $XDG_CONFIG_HOME/flac2x/config.toml
+.br
+or
+.I ~/.config/flac2x/config.toml
+.RE
+.PP
+User-defined presets in
+.B [presets.<name>]
+merge with (or override) the built-in presets.
+Named tracker profiles can be defined under
+.B [trackers.<name>]
+and selected with
+.BR \-\-tracker\-profile .
+Run
+.B flac2x \-\-init\-config
+to generate a commented example file.
+.SH EXAMPLES
+Transcode an album to MP3 V0 and Opus 192k:
+.PP
+.RS
+.nf
+flac2x \-f v0,opus \-o ~/Music/Transcodes "Artist \- Album [FLAC]"
+.fi
+.RE
+.PP
+Smart-downsample a 24-bit/96 kHz FLAC album to 16-bit/48 kHz FLAC and MP3 V0:
+.PP
+.RS
+.nf
+flac2x \-f flac16,v0 \-o ~/out "Artist \- Album [24\-96 FLAC]"
+.fi
+.RE
+.PP
+Force 44.1 kHz CD sample rate with Shibata noise-shaped dithering:
+.PP
+.RS
+.nf
+flac2x \-f flac16 \-\-force\-44k \-\-dither shibata \-o ~/out "Album [24\-96 FLAC]"
+.fi
+.RE
+.PP
+Transcode and build private torrents for any tracker:
+.PP
+.RS
+.nf
+flac2x \-f v0,320 \-o ~/tor \-t "https://tracker.example/announce" \-\-private \-\-source MYT "Album"
+.fi
+.RE
+.SH EXIT STATUS
+.TP
+.B 0
+All tracks, extra copies, and requested torrents completed successfully.
+.TP
+.B 1
+One or more tracks, configuration checks, or torrents failed.
+Torrents are never generated for albums with failed tracks.
+.SH SEE ALSO
+.BR ffmpeg (1),
+.BR ffprobe (1)

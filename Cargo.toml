@@ -1,0 +1,33 @@
+[package]
+name = "flac2x"
+version = "0.1.0"
+edition = "2024"
+authors = ["Omar Zeineddine <ozeineddine.dev@gmail.com>"]
+description = "Fast, tracker-agnostic parallel FLAC transcoder, smart hi-res downsampler, and native BitTorrent builder"
+license = "MIT"
+repository = "https://github.com/ozeddine/flac2x"
+homepage = "https://github.com/ozeddine/flac2x"
+readme = "README.md"
+keywords = ["flac", "audio", "transcoder", "ffmpeg", "torrent"]
+categories = ["command-line-utilities", "multimedia::audio"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+indicatif = "0.17"
+rayon = "1"
+reflink-copy = "0.1"
+serde = { version = "1", features = ["derive"] }
+sha1 = "0.10"
+thiserror = "2"
+toml = "0.8"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
