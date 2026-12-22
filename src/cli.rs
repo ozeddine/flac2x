@@ -31,7 +31,7 @@ impl DitherMethod {
 #[command(
     name = "flac2x",
     version,
-    about = "Fast, tracker-agnostic parallel FLAC transcoder, smart hi-res downsampler, and native BitTorrent builder",
+    about = "Parallel FLAC transcoder, hi-res downsampler, and BitTorrent builder",
     after_help = "Examples:\n  flac2x -f v0,opus -o ~/Music/Transcodes \"Artist - Album [FLAC]\"\n  flac2x -f flac16,v0 -o ~/out \"Artist - Album [24-96 FLAC]\"\n  flac2x -f v0,320 -t https://tracker.example/announce --private \"Album\""
 )]
 pub struct Cli {
