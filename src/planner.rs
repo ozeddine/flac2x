@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -125,6 +126,23 @@ fn scan_album(input_dir: &Path, copy_filter: &CopyFilter) -> Result<(Vec<PathBuf
     Ok((flac_files, extra_files))
 }
 
+/// Refuse plans that would write into an album being read, which could overwrite its FLACs.
+fn check_output_dirs(albums: &[AlbumPlan]) -> Result<()> {
+    let input_dirs: HashSet<&Path> = albums.iter().map(|a| a.input_dir.as_path()).collect();
+    for (format, out_dir) in albums.iter().flat_map(|a| &a.output_dirs) {
+        // Input dirs are canonical, and an output dir that doesn't exist yet can't be one of them.
+        if let Ok(resolved) = out_dir.canonicalize()
+            && input_dirs.contains(resolved.as_path())
+        {
+            bail!(
+                "output folder for `{format}` is also an input folder: {} (use a different --output or dir_template)",
+                resolved.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn build_plan(
     inputs: &[PathBuf],
     formats: &[(String, Preset)],
@@ -217,6 +235,8 @@ pub fn build_plan(
             output_dirs,
         });
     }
+
+    check_output_dirs(&albums)?;
 
     Ok(ExecutionPlan {
         albums,

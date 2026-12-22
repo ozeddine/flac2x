@@ -21,6 +21,17 @@ fn run_flac2x(args: &[&str], inputs: &[&Path]) {
     );
 }
 
+/// Run flac2x expecting it to fail, and return its stderr.
+fn run_flac2x_err(args: &[&str], inputs: &[&Path]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_flac2x"))
+        .args(args)
+        .args(inputs)
+        .output()
+        .expect("failed to execute flac2x binary");
+    assert!(!output.status.success(), "flac2x unexpectedly succeeded");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
 fn generate_flac(path: &Path, sample_rate: u32, sample_fmt: &str, title: &str, artist: &str) {
     let status = Command::new("ffmpeg")
         .args([
@@ -311,4 +322,21 @@ source = "CUSTOM"
         &out_dir.join("Solo - HiRes (Opus-128)"),
         "CUSTOM",
     );
+}
+
+#[test]
+fn refuses_to_write_into_an_input_folder() {
+    let tmp = TempDir::new().unwrap();
+    // The `flac` preset's label is "FLAC", so this album's output folder has the same name.
+    let album = tmp.path().join("Album [FLAC]");
+    fs::create_dir_all(&album).unwrap();
+    let track = album.join("01.flac");
+    generate_flac(&track, 96_000, "s32", "Source", "Artist");
+    let original = fs::read(&track).unwrap();
+
+    let out = tmp.path().to_str().unwrap();
+    let stderr = run_flac2x_err(&["-f", "flac", "--downsample", "-w", "-o", out], &[&album]);
+
+    assert!(stderr.contains("is also an input folder"), "{stderr}");
+    assert!(fs::read(&track).unwrap() == original, "source was modified");
 }
