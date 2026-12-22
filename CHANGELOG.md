@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Refuse to run when an output folder is also an input folder. Previously `-f flac -w` could overwrite the source FLACs.
 - Refuse to run when two outputs would share a folder, such as same-named albums or a `dir_template` without `{format}`. Previously files could be lost.
 - Refuse to run when two torrents would have the same file name. Previously one silently replaced the other.
+- Don't copy an extra file over a transcoded track of the same name, such as an `01.mp3` next to `01.flac`.
 
 ## [0.1.0] - 2026-12-02
 

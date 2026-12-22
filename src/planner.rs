@@ -263,13 +263,23 @@ pub fn build_plan(
             }
         }
 
+        // An extra like `01.mp3` next to `01.flac` must not replace the transcoded track.
+        let track_outputs: HashSet<PathBuf> = track_jobs
+            .iter()
+            .filter(|job| job.album_id == album_id)
+            .flat_map(|job| &job.targets)
+            .map(|target| path_key(&target.final_path))
+            .collect();
         for rel in &extra_files {
             for (_, out_dir) in &output_dirs {
-                extra_copies.push(ExtraCopyJob {
-                    album_id,
-                    src: input_dir.join(rel),
-                    dst: out_dir.join(rel),
-                });
+                let dst = out_dir.join(rel);
+                if !track_outputs.contains(&path_key(&dst)) {
+                    extra_copies.push(ExtraCopyJob {
+                        album_id,
+                        src: input_dir.join(rel),
+                        dst,
+                    });
+                }
             }
         }
 

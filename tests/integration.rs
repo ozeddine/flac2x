@@ -384,3 +384,19 @@ fn refuses_torrents_that_share_a_name() {
     // Without a tracker no torrents are created, so there is no conflict.
     run_flac2x(&args, &[&album]);
 }
+
+#[test]
+fn extra_files_never_replace_transcoded_tracks() {
+    let tmp = TempDir::new().unwrap();
+    let album = tmp.path().join("Album");
+    fs::create_dir_all(&album).unwrap();
+    generate_flac(&album.join("01.flac"), 44_100, "s16", "Song", "Artist");
+    fs::write(album.join("01.mp3"), b"old mp3").unwrap();
+    let out_dir = tmp.path().join("out");
+
+    let args = ["-f", "v0", "-w", "-o", out_dir.to_str().unwrap()];
+    run_flac2x(&args, &[&album]);
+
+    let (_, tags) = ffprobe_tags_and_rate(&out_dir.join("Album [V0]/01.mp3"));
+    assert!(tags.contains("Song"));
+}
