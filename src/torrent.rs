@@ -22,24 +22,29 @@ impl BValue {
         BValue::Bytes(s.as_ref().as_bytes().to_vec())
     }
 
+    fn dict<'a>(entries: impl IntoIterator<Item = (&'a str, BValue)>) -> Self {
+        BValue::Dict(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k.as_bytes().to_vec(), v))
+                .collect(),
+        )
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         self.encode_into(&mut out);
         out
     }
 
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    fn encode_into(&self, out: &mut Vec<u8>) {
         match self {
             BValue::Int(n) => {
                 out.push(b'i');
                 out.extend_from_slice(n.to_string().as_bytes());
                 out.push(b'e');
             }
-            BValue::Bytes(b) => {
-                out.extend_from_slice(b.len().to_string().as_bytes());
-                out.push(b':');
-                out.extend_from_slice(b);
-            }
+            BValue::Bytes(b) => encode_bytes(b, out),
             BValue::List(items) => {
                 out.push(b'l');
                 for item in items {
@@ -50,9 +55,7 @@ impl BValue {
             BValue::Dict(map) => {
                 out.push(b'd');
                 for (k, v) in map {
-                    out.extend_from_slice(k.len().to_string().as_bytes());
-                    out.push(b':');
-                    out.extend_from_slice(k);
+                    encode_bytes(k, out);
                     v.encode_into(out);
                 }
                 out.push(b'e');
@@ -61,7 +64,13 @@ impl BValue {
     }
 }
 
-/// Minimal bencode decoder (used for validation and tests).
+fn encode_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(bytes.len().to_string().as_bytes());
+    out.push(b':');
+    out.extend_from_slice(bytes);
+}
+
+/// Minimal bencode decoder, public so the integration tests can verify generated torrents.
 pub fn bencode_decode(input: &[u8]) -> Result<BValue> {
     let (val, rest) = decode_one(input)?;
     if !rest.is_empty() {
@@ -139,7 +148,6 @@ pub struct TorrentOptions {
 #[derive(Debug, Clone)]
 pub struct TorrentSummary {
     pub torrent_path: PathBuf,
-    pub total_size: u64,
     pub piece_length: u64,
     pub num_pieces: usize,
     pub file_count: usize,
@@ -147,7 +155,7 @@ pub struct TorrentSummary {
 
 /// Choose a power-of-two piece length between 256 KiB and 16 MiB targeting <= 1500 pieces,
 /// or validate an explicit user-supplied piece size in KiB.
-pub fn choose_piece_length(total_size: u64, explicit_kib: Option<u64>) -> Result<u64> {
+fn choose_piece_length(total_size: u64, explicit_kib: Option<u64>) -> Result<u64> {
     if let Some(kib) = explicit_kib {
         if kib < 16 || !kib.is_power_of_two() {
             bail!("--piece-size must be a power of two >= 16 KiB (got {kib})");
@@ -164,149 +172,106 @@ pub fn choose_piece_length(total_size: u64, explicit_kib: Option<u64>) -> Result
     Ok(piece_len)
 }
 
-#[derive(Debug, Clone)]
 struct FileEntry {
     rel_components: Vec<String>,
     abs_path: PathBuf,
     size: u64,
+    /// Position of this file's first byte in the concatenated torrent stream.
     start_offset: u64,
-    end_offset: u64,
 }
 
-fn collect_entries(target: &Path) -> Result<(bool, Vec<FileEntry>, u64)> {
-    if target.is_file() {
-        let size = fs::metadata(target)?.len();
-        let name = target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .context("invalid file name")?
-            .to_string();
-        return Ok((
-            false,
-            vec![FileEntry {
-                rel_components: vec![name],
-                abs_path: target.to_path_buf(),
-                size,
-                start_offset: 0,
-                end_offset: size,
-            }],
-            size,
-        ));
+impl FileEntry {
+    fn end_offset(&self) -> u64 {
+        self.start_offset + self.size
     }
+}
 
-    let mut raw = Vec::new();
-    for entry in WalkDir::new(target).follow_links(true) {
+/// List the files under `target_dir` in torrent order, along with their total size.
+fn collect_entries(target_dir: &Path) -> Result<(Vec<FileEntry>, u64)> {
+    let mut entries = Vec::new();
+    for entry in WalkDir::new(target_dir).follow_links(true) {
         let entry = entry?;
-        if !entry.file_type().is_file() {
+        let is_temp = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.contains(".flac2x.tmp."));
+        if !entry.file_type().is_file() || is_temp {
             continue;
         }
-        let path = entry.into_path();
-        if let Some(fname) = path.file_name().and_then(|s| s.to_str())
-            && fname.contains(".flac2x.tmp.")
-        {
-            continue;
-        }
-        let rel = path.strip_prefix(target)?;
-        let comps: Vec<String> = rel
+        let abs_path = entry.into_path();
+        let rel_components = abs_path
+            .strip_prefix(target_dir)?
             .components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect();
-        let size = fs::metadata(&path)?.len();
-        raw.push((comps, path, size));
-    }
-
-    raw.sort_by(|a, b| a.0.cmp(&b.0));
-    if raw.is_empty() {
-        bail!(
-            "cannot create torrent for empty directory {}",
-            target.display()
-        );
-    }
-
-    let mut entries = Vec::with_capacity(raw.len());
-    let mut offset = 0u64;
-    for (rel_components, abs_path, size) in raw {
-        let start_offset = offset;
-        let end_offset = offset + size;
-        offset = end_offset;
+        let size = fs::metadata(&abs_path)?.len();
         entries.push(FileEntry {
             rel_components,
             abs_path,
             size,
-            start_offset,
-            end_offset,
+            start_offset: 0, // assigned below, once the order is known
         });
     }
 
-    Ok((true, entries, offset))
+    if entries.is_empty() {
+        bail!(
+            "cannot create torrent for empty directory {}",
+            target_dir.display()
+        );
+    }
+
+    entries.sort_by(|a, b| a.rel_components.cmp(&b.rel_components));
+    let mut total_size = 0;
+    for entry in &mut entries {
+        entry.start_offset = total_size;
+        total_size += entry.size;
+    }
+    Ok((entries, total_size))
 }
 
 /// Hash all BitTorrent pieces in parallel across `rayon` threads.
 /// Each piece hashes only the exact overlapping byte slices from the sorted file stream.
 fn hash_pieces_parallel(entries: &[FileEntry], total_size: u64, piece_len: u64) -> Result<Vec<u8>> {
-    if total_size == 0 {
-        return Ok(Vec::new());
-    }
-
-    let num_pieces = total_size.div_ceil(piece_len) as usize;
-    let digests: Result<Vec<[u8; 20]>> = (0..num_pieces)
+    let digests = (0..total_size.div_ceil(piece_len))
         .into_par_iter()
         .map(|piece_idx| {
-            let piece_start = piece_idx as u64 * piece_len;
+            let piece_start = piece_idx * piece_len;
             let piece_end = (piece_start + piece_len).min(total_size);
-            let mut hasher = Sha1::new();
-            let mut buf = [0u8; 64 * 1024];
-
-            // Binary-search the first file whose end_offset > piece_start.
-            let mut idx = entries.partition_point(|f| f.end_offset <= piece_start);
-            let mut cursor = piece_start;
-
-            while cursor < piece_end && idx < entries.len() {
-                let file_entry = &entries[idx];
-                if file_entry.size == 0 {
-                    idx += 1;
-                    continue;
-                }
-                let file_offset = cursor - file_entry.start_offset;
-                let to_read = (piece_end - cursor).min(file_entry.end_offset - cursor);
-
-                let mut f = File::open(&file_entry.abs_path).with_context(|| {
-                    format!(
-                        "failed to open {} for hashing",
-                        file_entry.abs_path.display()
-                    )
-                })?;
-                if file_offset > 0 {
-                    f.seek(SeekFrom::Start(file_offset))?;
-                }
-
-                let mut remaining = to_read as usize;
-                while remaining > 0 {
-                    let chunk = remaining.min(buf.len());
-                    f.read_exact(&mut buf[..chunk])?;
-                    hasher.update(&buf[..chunk]);
-                    remaining -= chunk;
-                }
-
-                cursor += to_read;
-                idx += 1;
-            }
-
-            let digest: [u8; 20] = hasher.finalize().into();
-            Ok(digest)
+            hash_range(entries, piece_start, piece_end)
         })
-        .collect();
-
-    let digests = digests?;
-    let mut flat = Vec::with_capacity(digests.len() * 20);
-    for d in digests {
-        flat.extend_from_slice(&d);
-    }
-    Ok(flat)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(digests.concat())
 }
 
+/// SHA-1 of bytes `start..end` of the concatenated file stream.
+fn hash_range(entries: &[FileEntry], start: u64, end: u64) -> Result<[u8; 20]> {
+    let mut hasher = Sha1::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut cursor = start;
+
+    let first = entries.partition_point(|e| e.end_offset() <= start);
+    for entry in entries[first..].iter().filter(|e| e.size > 0) {
+        if cursor >= end {
+            break;
+        }
+        let mut file = File::open(&entry.abs_path)
+            .with_context(|| format!("failed to open {} for hashing", entry.abs_path.display()))?;
+        file.seek(SeekFrom::Start(cursor - entry.start_offset))?;
+
+        let slice_end = end.min(entry.end_offset());
+        while cursor < slice_end {
+            let chunk = (slice_end - cursor).min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..chunk])?;
+            hasher.update(&buf[..chunk]);
+            cursor += chunk as u64;
+        }
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Build a multi-file torrent for the directory `target_dir`.
 pub fn create_torrent(
-    target: &Path,
+    target_dir: &Path,
     output_torrent_path: &Path,
     opts: &TorrentOptions,
 ) -> Result<TorrentSummary> {
@@ -314,88 +279,94 @@ pub fn create_torrent(
         bail!("at least one tracker announce URL is required to build a torrent");
     }
 
-    let (is_dir, entries, total_size) = collect_entries(target)?;
+    let (entries, total_size) = collect_entries(target_dir)?;
     let piece_length = choose_piece_length(total_size, opts.piece_size_kib)?;
     let pieces = hash_pieces_parallel(&entries, total_size, piece_length)?;
     let num_pieces = pieces.len() / 20;
 
-    let name = target
+    let name = target_dir
         .file_name()
         .and_then(|n| n.to_str())
-        .with_context(|| format!("invalid target name: {}", target.display()))?;
+        .with_context(|| format!("invalid target name: {}", target_dir.display()))?;
 
-    let mut info = BTreeMap::new();
-    info.insert(b"name".to_vec(), BValue::str_bytes(name));
-    info.insert(b"piece length".to_vec(), BValue::Int(piece_length as i64));
-    info.insert(b"pieces".to_vec(), BValue::Bytes(pieces));
+    let metainfo = build_metainfo(name, &entries, piece_length, pieces, opts);
+    write_atomically(output_torrent_path, &metainfo.encode())?;
 
-    if is_dir {
-        let files_list = entries
-            .iter()
-            .map(|e| {
-                let mut fd = BTreeMap::new();
-                fd.insert(b"length".to_vec(), BValue::Int(e.size as i64));
-                fd.insert(
-                    b"path".to_vec(),
-                    BValue::List(e.rel_components.iter().map(BValue::str_bytes).collect()),
-                );
-                BValue::Dict(fd)
-            })
-            .collect();
-        info.insert(b"files".to_vec(), BValue::List(files_list));
-    } else {
-        info.insert(b"length".to_vec(), BValue::Int(total_size as i64));
-    }
+    Ok(TorrentSummary {
+        torrent_path: output_torrent_path.to_path_buf(),
+        piece_length,
+        num_pieces,
+        file_count: entries.len(),
+    })
+}
 
+fn build_metainfo(
+    name: &str,
+    entries: &[FileEntry],
+    piece_length: u64,
+    pieces: Vec<u8>,
+    opts: &TorrentOptions,
+) -> BValue {
+    let files = entries
+        .iter()
+        .map(|e| {
+            let path = e.rel_components.iter().map(BValue::str_bytes).collect();
+            BValue::dict([
+                ("length", BValue::Int(e.size as i64)),
+                ("path", BValue::List(path)),
+            ])
+        })
+        .collect();
+
+    let mut info = vec![
+        ("name", BValue::str_bytes(name)),
+        ("piece length", BValue::Int(piece_length as i64)),
+        ("pieces", BValue::Bytes(pieces)),
+        ("files", BValue::List(files)),
+    ];
     if opts.private {
-        info.insert(b"private".to_vec(), BValue::Int(1));
+        info.push(("private", BValue::Int(1)));
     }
-    if let Some(ref src) = opts.source {
-        info.insert(b"source".to_vec(), BValue::str_bytes(src));
+    if let Some(source) = &opts.source {
+        info.push(("source", BValue::str_bytes(source)));
     }
 
-    let mut root = BTreeMap::new();
-    root.insert(b"announce".to_vec(), BValue::str_bytes(&opts.announce[0]));
+    let mut root = vec![
+        ("announce", BValue::str_bytes(&opts.announce[0])),
+        ("created by", BValue::str_bytes(&opts.created_by)),
+        ("info", BValue::dict(info)),
+    ];
     if opts.announce.len() > 1 {
         let tiers = opts
             .announce
             .iter()
             .map(|url| BValue::List(vec![BValue::str_bytes(url)]))
             .collect();
-        root.insert(b"announce-list".to_vec(), BValue::List(tiers));
+        root.push(("announce-list", BValue::List(tiers)));
     }
-    root.insert(b"created by".to_vec(), BValue::str_bytes(&opts.created_by));
     if !opts.no_date {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        root.insert(b"creation date".to_vec(), BValue::Int(now));
+        root.push(("creation date", BValue::Int(now)));
     }
-    root.insert(b"info".to_vec(), BValue::Dict(info));
+    BValue::dict(root)
+}
 
-    let encoded = BValue::Dict(root).encode();
-
-    if let Some(parent) = output_torrent_path.parent() {
+fn write_atomically(path: &Path, contents: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp_path = output_torrent_path.with_extension("torrent.flac2x.tmp");
-    fs::write(&tmp_path, &encoded)
+    let tmp_path = path.with_extension("torrent.flac2x.tmp");
+    fs::write(&tmp_path, contents)
         .with_context(|| format!("failed to write {}", tmp_path.display()))?;
-    fs::rename(&tmp_path, output_torrent_path).with_context(|| {
+    fs::rename(&tmp_path, path).with_context(|| {
         format!(
             "failed to rename {} -> {}",
             tmp_path.display(),
-            output_torrent_path.display()
+            path.display()
         )
-    })?;
-
-    Ok(TorrentSummary {
-        torrent_path: output_torrent_path.to_path_buf(),
-        total_size,
-        piece_length,
-        num_pieces,
-        file_count: entries.len(),
     })
 }
 
@@ -406,14 +377,14 @@ mod tests {
 
     #[test]
     fn bencode_roundtrip_and_canonical_key_order() {
-        let mut dict = BTreeMap::new();
-        dict.insert(b"z".to_vec(), BValue::Int(42));
-        dict.insert(b"a".to_vec(), BValue::str_bytes("hello"));
-        dict.insert(
-            b"m".to_vec(),
-            BValue::List(vec![BValue::Int(-1), BValue::str_bytes("")]),
-        );
-        let val = BValue::Dict(dict);
+        let val = BValue::dict([
+            ("z", BValue::Int(42)),
+            ("a", BValue::str_bytes("hello")),
+            (
+                "m",
+                BValue::List(vec![BValue::Int(-1), BValue::str_bytes("")]),
+            ),
+        ]);
         let encoded = val.encode();
         assert_eq!(encoded, b"d1:a5:hello1:mli-1e0:e1:zi42ee");
         assert_eq!(bencode_decode(&encoded).unwrap(), val);
@@ -452,10 +423,7 @@ mod tests {
         assert_eq!(summary.piece_length, 16 * 1024);
 
         // Compute reference sequential SHA-1 hashes.
-        let mut concat = Vec::new();
-        concat.extend_from_slice(&data1);
-        concat.extend_from_slice(&data2);
-        concat.extend_from_slice(&data3);
+        let concat = [data1, data2, data3].concat();
 
         let mut expected_pieces = Vec::new();
         for chunk in concat.chunks(16 * 1024) {
