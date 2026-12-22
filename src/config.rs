@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use directories::BaseDirs;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::cli::DitherMethod;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct DefaultsConfig {
     pub output: Option<PathBuf>,
@@ -40,7 +40,7 @@ impl Default for DefaultsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct Preset {
     /// File extension without leading dot (e.g. "mp3", "opus", "m4a", "flac")
     pub ext: String,
@@ -65,11 +65,27 @@ pub struct Preset {
     pub id3v2_v3: bool,
 }
 
+impl Preset {
+    /// Same defaults as a TOML preset that sets only these four fields.
+    fn new(ext: &str, label: &str, codec: &str, args: &[&str]) -> Self {
+        Self {
+            ext: ext.into(),
+            label: label.into(),
+            codec: codec.into(),
+            args: args.iter().map(|&a| a.into()).collect(),
+            max_sample_rate: None,
+            target_bit_depth: None,
+            copy_artwork: true,
+            id3v2_v3: false,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct TrackerProfile {
     pub announce: Vec<String>,
@@ -79,7 +95,7 @@ pub struct TrackerProfile {
     pub piece_size_kib: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default)]
 struct RawConfig {
     defaults: Option<DefaultsConfig>,
@@ -96,165 +112,66 @@ pub struct Config {
 
 impl Config {
     pub fn builtin() -> Self {
-        let mut presets = BTreeMap::new();
-
-        presets.insert(
-            "v0".into(),
-            Preset {
-                ext: "mp3".into(),
-                label: "V0".into(),
-                codec: "libmp3lame".into(),
-                args: vec!["-q:a".into(), "0".into()],
-                max_sample_rate: Some(48_000),
-                target_bit_depth: None,
-                copy_artwork: true,
-                id3v2_v3: true,
-            },
-        );
-
-        presets.insert(
-            "320".into(),
-            Preset {
-                ext: "mp3".into(),
-                label: "320".into(),
-                codec: "libmp3lame".into(),
-                args: vec!["-b:a".into(), "320k".into()],
-                max_sample_rate: Some(48_000),
-                target_bit_depth: None,
-                copy_artwork: true,
-                id3v2_v3: true,
-            },
-        );
-
-        presets.insert(
-            "v2".into(),
-            Preset {
-                ext: "mp3".into(),
-                label: "V2".into(),
-                codec: "libmp3lame".into(),
-                args: vec!["-q:a".into(), "2".into()],
-                max_sample_rate: Some(48_000),
-                target_bit_depth: None,
-                copy_artwork: true,
-                id3v2_v3: true,
-            },
-        );
-
-        presets.insert(
-            "v8".into(),
-            Preset {
-                ext: "mp3".into(),
-                label: "V8".into(),
-                codec: "libmp3lame".into(),
-                args: vec!["-q:a".into(), "8".into()],
-                max_sample_rate: Some(48_000),
-                target_bit_depth: None,
-                copy_artwork: true,
-                id3v2_v3: true,
-            },
-        );
-
-        presets.insert(
-            "opus".into(),
-            Preset {
-                ext: "opus".into(),
-                label: "Opus".into(),
-                codec: "libopus".into(),
-                args: vec!["-b:a".into(), "192k".into(), "-vbr".into(), "on".into()],
-                max_sample_rate: None,
-                target_bit_depth: None,
-                copy_artwork: false,
-                id3v2_v3: false,
-            },
-        );
-
-        presets.insert(
-            "aac".into(),
-            Preset {
-                ext: "m4a".into(),
-                label: "AAC".into(),
-                codec: "auto_aac".into(),
-                args: vec!["-b:a".into(), "256k".into()],
-                max_sample_rate: Some(48_000),
-                target_bit_depth: None,
-                copy_artwork: true,
-                id3v2_v3: false,
-            },
-        );
-
-        presets.insert(
-            "alac".into(),
-            Preset {
-                ext: "m4a".into(),
-                label: "ALAC".into(),
-                codec: "alac".into(),
-                args: vec![],
-                max_sample_rate: None,
-                target_bit_depth: None,
-                copy_artwork: true,
-                id3v2_v3: false,
-            },
-        );
-
-        presets.insert(
-            "flac16".into(),
-            Preset {
-                ext: "flac".into(),
-                label: "FLAC-16".into(),
-                codec: "flac".into(),
-                args: vec!["-compression_level".into(), "8".into()],
-                max_sample_rate: Some(48_000),
-                target_bit_depth: Some(16),
-                copy_artwork: true,
-                id3v2_v3: false,
-            },
-        );
-
-        presets.insert(
-            "flac".into(),
-            Preset {
-                ext: "flac".into(),
-                label: "FLAC".into(),
-                codec: "flac".into(),
-                args: vec!["-compression_level".into(), "8".into()],
-                max_sample_rate: None,
-                target_bit_depth: None,
-                copy_artwork: true,
-                id3v2_v3: false,
-            },
-        );
+        let mp3 = |label, args| Preset {
+            max_sample_rate: Some(48_000),
+            id3v2_v3: true,
+            ..Preset::new("mp3", label, "libmp3lame", args)
+        };
+        let presets = [
+            ("v0", mp3("V0", &["-q:a", "0"])),
+            ("320", mp3("320", &["-b:a", "320k"])),
+            ("v2", mp3("V2", &["-q:a", "2"])),
+            ("v8", mp3("V8", &["-q:a", "8"])),
+            (
+                "opus",
+                Preset {
+                    copy_artwork: false,
+                    ..Preset::new("opus", "Opus", "libopus", &["-b:a", "192k", "-vbr", "on"])
+                },
+            ),
+            (
+                "aac",
+                Preset {
+                    max_sample_rate: Some(48_000),
+                    ..Preset::new("m4a", "AAC", "auto_aac", &["-b:a", "256k"])
+                },
+            ),
+            ("alac", Preset::new("m4a", "ALAC", "alac", &[])),
+            (
+                "flac16",
+                Preset {
+                    max_sample_rate: Some(48_000),
+                    target_bit_depth: Some(16),
+                    ..Preset::new("flac", "FLAC-16", "flac", &["-compression_level", "8"])
+                },
+            ),
+            (
+                "flac",
+                Preset::new("flac", "FLAC", "flac", &["-compression_level", "8"]),
+            ),
+        ];
 
         Self {
             defaults: DefaultsConfig::default(),
-            presets,
+            presets: presets.map(|(name, p)| (name.to_string(), p)).into(),
             trackers: BTreeMap::new(),
         }
     }
 
     pub fn default_path() -> Option<PathBuf> {
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-            && !xdg.trim().is_empty()
-        {
-            return Some(PathBuf::from(xdg).join("flac2x").join("config.toml"));
-        }
-        BaseDirs::new().map(|b| {
-            b.home_dir()
-                .join(".config")
-                .join("flac2x")
-                .join("config.toml")
-        })
+        let config_home = match std::env::var("XDG_CONFIG_HOME") {
+            Ok(xdg) if !xdg.trim().is_empty() => PathBuf::from(xdg),
+            _ => BaseDirs::new()?.home_dir().join(".config"),
+        };
+        Some(config_home.join("flac2x").join("config.toml"))
     }
 
     pub fn load(explicit_path: Option<&Path>) -> Result<Self> {
         let mut cfg = Self::builtin();
 
         let path = match explicit_path {
-            Some(p) => {
-                if !p.exists() {
-                    anyhow::bail!("config file not found: {}", p.display());
-                }
-                Some(p.to_path_buf())
-            }
+            Some(p) if !p.exists() => bail!("config file not found: {}", p.display()),
+            Some(p) => Some(p.to_path_buf()),
             None => Self::default_path().filter(|p| p.exists()),
         };
 
@@ -268,7 +185,7 @@ impl Config {
         Ok(cfg)
     }
 
-    pub fn merge_toml(&mut self, toml_str: &str) -> Result<()> {
+    fn merge_toml(&mut self, toml_str: &str) -> Result<()> {
         let raw: RawConfig = toml::from_str(toml_str)?;
         if let Some(defaults) = raw.defaults {
             self.defaults = defaults;
@@ -276,9 +193,7 @@ impl Config {
         for (name, preset) in raw.presets {
             self.presets.insert(name.to_lowercase(), preset);
         }
-        for (name, tracker) in raw.trackers {
-            self.trackers.insert(name, tracker);
-        }
+        self.trackers.extend(raw.trackers);
         Ok(())
     }
 

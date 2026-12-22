@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DitherMethod {
     #[default]
@@ -40,47 +40,47 @@ pub struct Cli {
     pub formats: Vec<String>,
 
     /// Output directory for transcoded albums (default: current directory or config default)
-    #[arg(short = 'o', long = "output")]
+    #[arg(short, long)]
     pub output: Option<PathBuf>,
 
     /// Independent output directory for .torrent files (defaults to --output)
-    #[arg(short = 'O', long = "torrent-dir")]
+    #[arg(short = 'O', long)]
     pub torrent_dir: Option<PathBuf>,
 
     /// Number of parallel worker threads (defaults to logical CPU count)
-    #[arg(short = 'j', long = "jobs")]
+    #[arg(short, long)]
     pub jobs: Option<usize>,
 
     /// Enable smart hi-res downsampling/dithering for 'flac' outputs (always active for 'flac16')
-    #[arg(long = "downsample")]
+    #[arg(long)]
     pub downsample: bool,
 
     /// Force 44.1 kHz when downsampling instead of integer-multiple 48 kHz for 96/192 kHz sources
-    #[arg(long = "force-44k")]
+    #[arg(long)]
     pub force_44k: bool,
 
     /// Dither method when downsampling to 16-bit
-    #[arg(long = "dither", value_enum)]
+    #[arg(long)]
     pub dither: Option<DitherMethod>,
 
     /// Do not copy non-audio files (artwork, logs, cues, etc.)
-    #[arg(long = "no-other")]
+    #[arg(long)]
     pub no_other: bool,
 
     /// Do not copy *.log files
-    #[arg(long = "no-log")]
+    #[arg(long)]
     pub no_log: bool,
 
     /// Do not copy *.cue files
-    #[arg(long = "no-cue")]
+    #[arg(long)]
     pub no_cue: bool,
 
     /// Do not copy hidden dotfiles (e.g. .DS_Store)
-    #[arg(long = "no-dots")]
+    #[arg(long)]
     pub no_dots: bool,
 
     /// Overwrite existing transcoded files and non-audio files
-    #[arg(short = 'w', long = "overwrite")]
+    #[arg(short = 'w', long)]
     pub overwrite: bool,
 
     /// Tracker announce URL (repeatable for multi-tracker torrents)
@@ -88,15 +88,15 @@ pub struct Cli {
     pub trackers: Vec<String>,
 
     /// Named tracker profile from config.toml
-    #[arg(long = "tracker-profile")]
+    #[arg(long)]
     pub tracker_profile: Option<String>,
 
     /// Mark generated .torrent files as private (private=1)
-    #[arg(long = "private")]
+    #[arg(long)]
     pub private: bool,
 
     /// Optional 'source' tag written into the torrent info dictionary
-    #[arg(long = "source")]
+    #[arg(long)]
     pub source: Option<String>,
 
     /// Explicit torrent piece size in KiB (power of two, e.g. 256, 512, 1024; auto if omitted)
@@ -104,19 +104,19 @@ pub struct Cli {
     pub piece_size_kib: Option<u64>,
 
     /// Omit creation date from generated .torrent files
-    #[arg(long = "no-date")]
+    #[arg(long)]
     pub no_date: bool,
 
     /// Also create a .torrent for each original input FLAC directory
-    #[arg(long = "original")]
+    #[arg(long)]
     pub original: bool,
 
     /// Skip torrent creation even if a tracker or tracker profile is configured
-    #[arg(long = "no-torrent")]
+    #[arg(long)]
     pub no_torrent: bool,
 
     /// Skip input directories that contain no .flac files instead of erroring
-    #[arg(long = "ignore-empty")]
+    #[arg(long)]
     pub ignore_empty: bool,
 
     /// Path to a custom TOML config file
@@ -124,23 +124,23 @@ pub struct Cli {
     pub config_path: Option<PathBuf>,
 
     /// Write a sample config.toml to the default config path and exit
-    #[arg(long = "init-config")]
+    #[arg(long)]
     pub init_config: bool,
 
     /// Print all available presets (built-in + user config) and detected ffmpeg capabilities
-    #[arg(long = "list-presets")]
+    #[arg(long)]
     pub list_presets: bool,
 
     /// Show planned transcode/copy/torrent actions without modifying any files
-    #[arg(long = "dry-run")]
+    #[arg(long)]
     pub dry_run: bool,
 
     /// Print executed ffmpeg commands and extra diagnostic info
-    #[arg(short = 'v', long = "verbose")]
+    #[arg(short, long)]
     pub verbose: bool,
 
     /// Suppress progress output
-    #[arg(short = 'q', long = "quiet")]
+    #[arg(short, long)]
     pub quiet: bool,
 
     /// Input album directories containing .flac files
