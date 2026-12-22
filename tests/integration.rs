@@ -7,6 +7,20 @@ use flac2x::torrent::{BValue, bencode_decode};
 use sha1::{Digest, Sha1};
 use tempfile::TempDir;
 
+fn run_flac2x(args: &[&str], inputs: &[&Path]) {
+    let output = Command::new(env!("CARGO_BIN_EXE_flac2x"))
+        .args(args)
+        .args(inputs)
+        .output()
+        .expect("failed to execute flac2x binary");
+    assert!(
+        output.status.success(),
+        "flac2x failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn generate_flac(path: &Path, sample_rate: u32, sample_fmt: &str, title: &str, artist: &str) {
     let status = Command::new("ffmpeg")
         .args([
@@ -156,9 +170,8 @@ fn end_to_end_multi_format_transcode_downsample_and_torrent() {
     assert_eq!(hr_info.sample_rate, 96_000);
     assert_eq!(hr_info.bits_per_sample, 24);
 
-    let bin = env!("CARGO_BIN_EXE_flac2x");
-    let output = Command::new(bin)
-        .args([
+    run_flac2x(
+        &[
             "-f",
             "v0,320,opus,aac,alac,flac16",
             "-o",
@@ -174,17 +187,8 @@ fn end_to_end_multi_format_transcode_downsample_and_torrent() {
             "--no-dots",
             "--original",
             "--quiet",
-        ])
-        .arg(&cd_album)
-        .arg(&hires_album)
-        .output()
-        .expect("failed to execute flac2x binary");
-
-    assert!(
-        output.status.success(),
-        "flac2x failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        ],
+        &[&cd_album, &hires_album],
     );
 
     // 1. Verify CD album outputs, extra-file filters, and byte-exact direct copy for flac16.
@@ -215,19 +219,18 @@ fn end_to_end_multi_format_transcode_downsample_and_torrent() {
     assert!(v0_tags.contains("HiRes Song"));
     assert!(v0_tags.contains("HiRes Artist"));
 
-    let (_opus_sr, opus_tags) = ffprobe_tags_and_rate(
-        &out_dir.join("Artist - CD Album [Opus]/01 - $100% 'Test' Track.opus"),
-    );
-    assert!(opus_tags.contains("CD Song"));
-
-    let (_aac_sr, aac_tags) =
-        ffprobe_tags_and_rate(&out_dir.join("Artist - CD Album [AAC]/01 - $100% 'Test' Track.m4a"));
-    assert!(aac_tags.contains("CD Song"));
-
-    let (_alac_sr, alac_tags) = ffprobe_tags_and_rate(
-        &out_dir.join("Artist - CD Album [ALAC]/01 - $100% 'Test' Track.m4a"),
-    );
-    assert!(alac_tags.contains("CD Song"));
+    for (label, ext) in [
+        ("320", "mp3"),
+        ("Opus", "opus"),
+        ("AAC", "m4a"),
+        ("ALAC", "m4a"),
+    ] {
+        let path = out_dir.join(format!(
+            "Artist - CD Album [{label}]/01 - $100% 'Test' Track.{ext}"
+        ));
+        let (_, tags) = ffprobe_tags_and_rate(&path);
+        assert!(tags.contains("CD Song"), "missing title tag in {label}");
+    }
 
     // 3. Verify torrents for transcoded outputs and original FLAC dirs.
     verify_torrent_file(
@@ -279,9 +282,8 @@ source = "CUSTOM"
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_flac2x");
-    let output = Command::new(bin)
-        .args([
+    run_flac2x(
+        &[
             "--config",
             cfg_path.to_str().unwrap(),
             "-f",
@@ -294,15 +296,8 @@ source = "CUSTOM"
             "-o",
             out_dir.to_str().unwrap(),
             "--quiet",
-        ])
-        .arg(&album)
-        .output()
-        .expect("run flac2x");
-
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+        ],
+        &[&album],
     );
 
     let f16 = out_dir.join("Solo - HiRes (FLAC-16)/01.flac");
