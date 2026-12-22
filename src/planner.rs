@@ -46,6 +46,31 @@ pub struct ExecutionPlan {
     pub extra_copies: Vec<ExtraCopyJob>,
 }
 
+impl ExecutionPlan {
+    /// Refuse plans where two torrents would get the same file name, as each is named after its
+    /// folder and they all go to one directory.
+    pub fn check_torrent_names(&self, include_originals: bool) -> Result<()> {
+        let mut seen = HashSet::new();
+        for album in &self.albums {
+            let original = include_originals.then_some(&album.input_dir);
+            let outputs = album.output_dirs.iter().map(|(_, dir)| dir);
+            for name in original
+                .into_iter()
+                .chain(outputs)
+                .filter_map(|dir| dir.file_name())
+            {
+                if !seen.insert(path_key(Path::new(name))) {
+                    bail!(
+                        "more than one torrent would be named {}.torrent (create them in separate runs with different --torrent-dir folders)",
+                        name.to_string_lossy()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Generate the output directory name for a given input album basename and format label.
 ///
 /// If `template` is provided, replaces `{name}` and `{format}`.

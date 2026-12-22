@@ -78,6 +78,9 @@ fn run() -> Result<ExitCode> {
         &copy_filter,
         cli.ignore_empty,
     )?;
+    if torrent_opts.is_some() {
+        plan.check_torrent_names(cli.original)?;
+    }
 
     if cli.dry_run {
         print_dry_run(&plan, &caps);

@@ -364,3 +364,23 @@ fn refuses_outputs_that_share_a_folder() {
 
     assert!(!out_dir.exists(), "nothing should be written");
 }
+
+#[test]
+fn refuses_torrents_that_share_a_name() {
+    let tmp = TempDir::new().unwrap();
+    let album = tmp.path().join("Album [FLAC]");
+    fs::create_dir_all(&album).unwrap();
+    generate_flac(&album.join("01.flac"), 44_100, "s16", "Song", "Artist");
+    let out_dir = tmp.path().join("out");
+    let out = out_dir.to_str().unwrap();
+
+    // The original and the `flac` output are both called "Album [FLAC]".
+    let args = ["-f", "flac", "--original", "-o", out];
+    let tracker = ["-t", "https://tracker.invalid/announce"];
+    let stderr = run_flac2x_err(&[&args[..], &tracker].concat(), &[&album]);
+    assert!(stderr.contains("more than one torrent"), "{stderr}");
+    assert!(!out_dir.exists(), "nothing should be written");
+
+    // Without a tracker no torrents are created, so there is no conflict.
+    run_flac2x(&args, &[&album]);
+}
