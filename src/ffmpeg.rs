@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::Preset;
 use crate::flac::{DownsampleOpts, FlacInfo, ResamplePlan, plan_resample};
+use crate::fsutil::{copy_atomically, temp_output_path};
 
 #[derive(Debug, Clone)]
 pub struct FfmpegCaps {
@@ -137,18 +138,6 @@ fn build_aresample_filter(plan: &ResamplePlan, caps: &FfmpegCaps) -> Option<Stri
     Some(filter)
 }
 
-fn temp_output_path(final_path: &Path) -> PathBuf {
-    let stem = final_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("out");
-    let ext = final_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("tmp");
-    final_path.with_file_name(format!(".{stem}.flac2x.tmp.{ext}"))
-}
-
 /// Format an `ffmpeg` command line for `--verbose` diagnostics.
 fn format_command(cmd: &Command) -> String {
     let mut s = String::from("ffmpeg");
@@ -227,26 +216,11 @@ pub fn execute_track(
                 .with_context(|| format!("failed to create directory {}", parent.display()))?;
         }
 
-        let tmp = temp_output_path(&target.final_path);
         if target.direct_copy {
-            let _ = fs::remove_file(&tmp);
-            reflink_copy::reflink_or_copy(input, &tmp).with_context(|| {
-                format!(
-                    "failed to copy {} -> {}",
-                    input.display(),
-                    target.final_path.display()
-                )
-            })?;
-            fs::rename(&tmp, &target.final_path).with_context(|| {
-                format!(
-                    "failed to finalize {} -> {}",
-                    tmp.display(),
-                    target.final_path.display()
-                )
-            })?;
+            copy_atomically(input, &target.final_path)?;
             produced += 1;
         } else {
-            encode_targets.push((target, tmp));
+            encode_targets.push((target, temp_output_path(&target.final_path)));
         }
     }
 
