@@ -20,15 +20,7 @@ pub enum FlacError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlacInfo {
     pub sample_rate: u32,
-    pub channels: u8,
     pub bits_per_sample: u8,
-    pub total_samples: u64,
-}
-
-impl FlacInfo {
-    pub fn is_hires(&self) -> bool {
-        self.bits_per_sample > 16 || self.sample_rate > 48_000
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,11 +44,10 @@ impl ResamplePlan {
 }
 
 pub fn parse_flac_info(path: &Path) -> Result<FlacInfo, FlacError> {
-    let file = File::open(path)?;
-    parse_flac_info_from_reader(file)
+    parse_flac_info_from_reader(File::open(path)?)
 }
 
-pub fn parse_flac_info_from_reader<R: Read>(mut reader: R) -> Result<FlacInfo, FlacError> {
+fn parse_flac_info_from_reader<R: Read>(mut reader: R) -> Result<FlacInfo, FlacError> {
     let mut magic = [0u8; 4];
     reader.read_exact(&mut magic)?;
 
@@ -65,10 +56,10 @@ pub fn parse_flac_info_from_reader<R: Read>(mut reader: R) -> Result<FlacInfo, F
         let mut rest_id3_header = [0u8; 6];
         reader.read_exact(&mut rest_id3_header)?;
         let flags = rest_id3_header[1];
-        let size = ((rest_id3_header[2] as u64 & 0x7F) << 21)
-            | ((rest_id3_header[3] as u64 & 0x7F) << 14)
-            | ((rest_id3_header[4] as u64 & 0x7F) << 7)
-            | (rest_id3_header[5] as u64 & 0x7F);
+        // The tag size is "synchsafe": 7 bits per byte.
+        let size = rest_id3_header[2..]
+            .iter()
+            .fold(0u64, |acc, &b| (acc << 7) | u64::from(b & 0x7F));
         let footer = if (flags & 0x10) != 0 { 10 } else { 0 };
         io::copy(&mut reader.by_ref().take(size + footer), &mut io::sink())?;
         reader.read_exact(&mut magic)?;
@@ -81,9 +72,7 @@ pub fn parse_flac_info_from_reader<R: Read>(mut reader: R) -> Result<FlacInfo, F
     let mut block_header = [0u8; 4];
     reader.read_exact(&mut block_header)?;
     let block_type = block_header[0] & 0x7F;
-    let block_len = ((block_header[1] as usize) << 16)
-        | ((block_header[2] as usize) << 8)
-        | (block_header[3] as usize);
+    let block_len = u32::from_be_bytes([0, block_header[1], block_header[2], block_header[3]]);
 
     // Per RFC 9639, STREAMINFO (type 0) must be the first metadata block and 34 bytes long.
     if block_type != 0 || block_len < 34 {
@@ -100,9 +89,7 @@ pub fn parse_flac_info_from_reader<R: Read>(mut reader: R) -> Result<FlacInfo, F
     //   total_samples:   36 bits
     let packed = u64::from_be_bytes(streaminfo[10..18].try_into().unwrap());
     let sample_rate = (packed >> 44) as u32;
-    let channels = (((packed >> 41) & 0x7) + 1) as u8;
     let bits_per_sample = (((packed >> 36) & 0x1F) + 1) as u8;
-    let total_samples = packed & 0x000F_FFFF_FFFF;
 
     if sample_rate == 0 {
         return Err(FlacError::InvalidStreamInfo);
@@ -110,9 +97,7 @@ pub fn parse_flac_info_from_reader<R: Read>(mut reader: R) -> Result<FlacInfo, F
 
     Ok(FlacInfo {
         sample_rate,
-        channels,
         bits_per_sample,
-        total_samples,
     })
 }
 
@@ -130,11 +115,7 @@ pub fn plan_resample(info: &FlacInfo, preset: &Preset, opts: &DownsampleOpts) ->
     let want_16bit =
         preset.target_bit_depth == Some(16) || (opts.enable_downsample && preset.codec == "flac");
 
-    let max_rate = if want_16bit {
-        Some(preset.max_sample_rate.unwrap_or(48_000))
-    } else {
-        preset.max_sample_rate
-    };
+    let max_rate = preset.max_sample_rate.or(want_16bit.then_some(48_000));
 
     let target_sample_rate = if want_16bit && opts.force_44k && info.sample_rate != 44_100 {
         Some(44_100)
@@ -151,13 +132,9 @@ pub fn plan_resample(info: &FlacInfo, preset: &Preset, opts: &DownsampleOpts) ->
     };
 
     let target_bit_depth =
-        if want_16bit && (info.bits_per_sample > 16 || target_sample_rate.is_some()) {
-            Some(16)
-        } else {
-            None
-        };
+        (want_16bit && (info.bits_per_sample > 16 || target_sample_rate.is_some())).then_some(16);
 
-    let dither = if target_bit_depth == Some(16) {
+    let dither = if target_bit_depth.is_some() {
         opts.dither
     } else {
         DitherMethod::None
@@ -175,21 +152,13 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
-    fn make_synthetic_flac_header(
-        sample_rate: u32,
-        channels: u8,
-        bps: u8,
-        total_samples: u64,
-    ) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"fLaC");
+    fn make_synthetic_flac_header(sample_rate: u32, bps: u8) -> Vec<u8> {
         // Last metadata block (0x80) | STREAMINFO (0x00), length = 34
-        buf.extend_from_slice(&[0x80, 0x00, 0x00, 34]);
+        let mut buf = b"fLaC\x80\x00\x00\x22".to_vec();
         let mut si = [0u8; 34];
-        let packed = ((sample_rate as u64) << 44)
-            | (((channels - 1) as u64) << 41)
-            | (((bps - 1) as u64) << 36)
-            | (total_samples & 0x000F_FFFF_FFFF);
+        // Fill the neighbouring fields (stereo, 123,456 samples) so bad masking shows up.
+        let packed =
+            (u64::from(sample_rate) << 44) | (1 << 41) | (u64::from(bps - 1) << 36) | 123_456;
         si[10..18].copy_from_slice(&packed.to_be_bytes());
         buf.extend_from_slice(&si);
         buf
@@ -197,19 +166,16 @@ mod tests {
 
     #[test]
     fn parses_standard_and_hires_streaminfo() {
-        let h1 = make_synthetic_flac_header(44_100, 2, 16, 123_456);
-        let info1 = parse_flac_info_from_reader(&h1[..]).unwrap();
-        assert_eq!(info1.sample_rate, 44_100);
-        assert_eq!(info1.channels, 2);
-        assert_eq!(info1.bits_per_sample, 16);
-        assert_eq!(info1.total_samples, 123_456);
-        assert!(!info1.is_hires());
-
-        let h2 = make_synthetic_flac_header(96_000, 2, 24, 9_999_999);
-        let info2 = parse_flac_info_from_reader(&h2[..]).unwrap();
-        assert_eq!(info2.sample_rate, 96_000);
-        assert_eq!(info2.bits_per_sample, 24);
-        assert!(info2.is_hires());
+        for (sample_rate, bits_per_sample) in [(44_100, 16), (96_000, 24)] {
+            let header = make_synthetic_flac_header(sample_rate, bits_per_sample);
+            assert_eq!(
+                parse_flac_info_from_reader(&header[..]).unwrap(),
+                FlacInfo {
+                    sample_rate,
+                    bits_per_sample
+                }
+            );
+        }
     }
 
     #[test]
@@ -219,7 +185,7 @@ mod tests {
         buf.extend_from_slice(b"ID3");
         buf.extend_from_slice(&[3, 0, 0, 0, 0, 0, 5]);
         buf.extend_from_slice(b"hello");
-        buf.extend_from_slice(&make_synthetic_flac_header(88_200, 2, 24, 42));
+        buf.extend_from_slice(&make_synthetic_flac_header(88_200, 24));
 
         let info = parse_flac_info_from_reader(&buf[..]).unwrap();
         assert_eq!(info.sample_rate, 88_200);
@@ -246,18 +212,14 @@ mod tests {
         // 16/44.1 -> noop for flac16
         let cd = FlacInfo {
             sample_rate: 44_100,
-            channels: 2,
             bits_per_sample: 16,
-            total_samples: 1000,
         };
         assert!(plan_resample(&cd, flac16, &opts).is_noop());
 
         // 24/96 -> 16/48 + dither for flac16; 48kHz (no 16-bit truncation) for v0
         let hr96 = FlacInfo {
             sample_rate: 96_000,
-            channels: 2,
             bits_per_sample: 24,
-            total_samples: 1000,
         };
         let p_flac = plan_resample(&hr96, flac16, &opts);
         assert_eq!(p_flac.target_sample_rate, Some(48_000));
@@ -272,9 +234,7 @@ mod tests {
         // 24/88.2 -> 16/44.1
         let hr88 = FlacInfo {
             sample_rate: 88_200,
-            channels: 2,
             bits_per_sample: 24,
-            total_samples: 1000,
         };
         assert_eq!(
             plan_resample(&hr88, flac16, &opts).target_sample_rate,
