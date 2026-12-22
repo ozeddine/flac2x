@@ -17,6 +17,7 @@ pub struct CopyFilter {
 
 #[derive(Debug, Clone)]
 pub struct TrackJob {
+    /// Index into `ExecutionPlan::albums`.
     pub album_id: usize,
     pub input_path: PathBuf,
     pub flac_info: FlacInfo,
@@ -25,6 +26,7 @@ pub struct TrackJob {
 
 #[derive(Debug, Clone)]
 pub struct ExtraCopyJob {
+    /// Index into `ExecutionPlan::albums`.
     pub album_id: usize,
     pub src: PathBuf,
     pub dst: PathBuf,
@@ -32,10 +34,8 @@ pub struct ExtraCopyJob {
 
 #[derive(Debug, Clone)]
 pub struct AlbumPlan {
-    pub album_id: usize,
     pub input_dir: PathBuf,
     pub output_dirs: Vec<(String, PathBuf)>,
-    pub track_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -50,42 +50,36 @@ pub struct ExecutionPlan {
 /// If `template` is provided, replaces `{name}` and `{format}`.
 /// Otherwise, replaces the first case-insensitive occurrence of `FLAC` with `label`,
 /// or appends ` [{label}]` if no `FLAC` token is present.
-pub fn format_output_dirname(input_name: &str, label: &str, template: Option<&str>) -> String {
+fn format_output_dirname(input_name: &str, label: &str, template: Option<&str>) -> String {
     if let Some(tmpl) = template {
         return tmpl
             .replace("{name}", input_name)
             .replace("{format}", label);
     }
 
-    let lower = input_name.to_ascii_lowercase();
-    if let Some(pos) = lower.find("flac") {
-        let mut out = String::with_capacity(input_name.len() + label.len());
-        out.push_str(&input_name[..pos]);
-        out.push_str(label);
-        out.push_str(&input_name[pos + 4..]);
-        out
-    } else {
-        format!("{input_name} [{label}]")
+    match input_name.to_ascii_lowercase().find("flac") {
+        Some(pos) => format!("{}{label}{}", &input_name[..pos], &input_name[pos + 4..]),
+        None => format!("{input_name} [{label}]"),
     }
 }
 
-pub fn is_flac_path(path: &Path) -> bool {
+fn is_flac_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
 }
 
-pub fn should_copy_extra(rel_path: &Path, filter: &CopyFilter) -> bool {
+fn should_copy_extra(rel_path: &Path, filter: &CopyFilter) -> bool {
     if !filter.copy_other {
         return false;
     }
 
-    if filter.skip_dots {
-        for comp in rel_path.components() {
-            if comp.as_os_str().to_string_lossy().starts_with('.') {
-                return false;
-            }
-        }
+    if filter.skip_dots
+        && rel_path
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    {
+        return false;
     }
 
     if let Some(ext) = rel_path.extension().and_then(|e| e.to_str()) {
@@ -104,7 +98,33 @@ pub fn should_copy_extra(rel_path: &Path, filter: &CopyFilter) -> bool {
     true
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Walk an album directory, returning its FLAC files (absolute paths) and the extra files
+/// to copy (paths relative to `input_dir`), both sorted.
+fn scan_album(input_dir: &Path, copy_filter: &CopyFilter) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut flac_files = Vec::new();
+    let mut extra_files = Vec::new();
+
+    for entry in WalkDir::new(input_dir).follow_links(true) {
+        let entry = entry.with_context(|| format!("error walking {}", input_dir.display()))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.into_path();
+        if is_flac_path(&path) {
+            flac_files.push(path);
+        } else {
+            let rel = path.strip_prefix(input_dir).unwrap_or(&path);
+            if should_copy_extra(rel, copy_filter) {
+                extra_files.push(rel.to_path_buf());
+            }
+        }
+    }
+
+    flac_files.sort();
+    extra_files.sort();
+    Ok((flac_files, extra_files))
+}
+
 pub fn build_plan(
     inputs: &[PathBuf],
     formats: &[(String, Preset)],
@@ -131,28 +151,7 @@ pub fn build_plan(
             .and_then(|n| n.to_str())
             .with_context(|| format!("invalid directory name: {}", input_dir.display()))?;
 
-        let mut flac_files = Vec::new();
-        let mut other_files = Vec::new();
-
-        for entry in WalkDir::new(&input_dir).follow_links(true) {
-            let entry = entry.with_context(|| format!("error walking {}", input_dir.display()))?;
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.into_path();
-            if is_flac_path(&path) {
-                flac_files.push(path);
-            } else {
-                let rel = path.strip_prefix(&input_dir).unwrap_or(&path);
-                if should_copy_extra(rel, copy_filter) {
-                    other_files.push((path.clone(), rel.to_path_buf()));
-                }
-            }
-        }
-
-        flac_files.sort();
-        other_files.sort_by(|a, b| a.1.cmp(&b.1));
-
+        let (flac_files, extra_files) = scan_album(&input_dir, copy_filter)?;
         if flac_files.is_empty() {
             if ignore_empty {
                 continue;
@@ -164,57 +163,58 @@ pub fn build_plan(
         }
 
         let album_id = albums.len();
-        let mut output_dirs = Vec::with_capacity(formats.len());
-        for (preset_name, preset) in formats {
-            let out_dirname = format_output_dirname(input_basename, &preset.label, dir_template);
-            output_dirs.push((preset_name.clone(), output_root.join(out_dirname)));
-        }
+        let output_dirs: Vec<(String, PathBuf)> = formats
+            .iter()
+            .map(|(preset_name, preset)| {
+                let dirname = format_output_dirname(input_basename, &preset.label, dir_template);
+                (preset_name.clone(), output_root.join(dirname))
+            })
+            .collect();
 
-        for flac_path in &flac_files {
-            let flac_info = parse_flac_info(flac_path).with_context(|| {
-                format!("failed to inspect FLAC header: {}", flac_path.display())
+        for input_path in flac_files {
+            let flac_info = parse_flac_info(&input_path).with_context(|| {
+                format!("failed to inspect FLAC header: {}", input_path.display())
             })?;
-            let rel = flac_path.strip_prefix(&input_dir).unwrap_or(flac_path);
+            let rel = input_path.strip_prefix(&input_dir).unwrap_or(&input_path);
 
-            let mut targets = Vec::with_capacity(formats.len());
-            for ((preset_name, preset), (_, out_dir)) in formats.iter().zip(&output_dirs) {
-                let mut rel_target = rel.to_path_buf();
-                rel_target.set_extension(&preset.ext);
-                let final_path = out_dir.join(rel_target);
-                targets.push(TrackOutputTarget::new(
-                    preset_name.clone(),
-                    preset.clone(),
-                    final_path,
-                    &flac_info,
-                    downsample_opts,
-                ));
-            }
+            let targets: Vec<TrackOutputTarget> = formats
+                .iter()
+                .zip(&output_dirs)
+                .map(|((preset_name, preset), (_, out_dir))| {
+                    TrackOutputTarget::new(
+                        preset_name.clone(),
+                        preset.clone(),
+                        out_dir.join(rel.with_extension(&preset.ext)),
+                        &flac_info,
+                        downsample_opts,
+                    )
+                })
+                .collect();
 
+            // `--original` without any formats only builds torrents.
             if !targets.is_empty() {
                 track_jobs.push(TrackJob {
                     album_id,
-                    input_path: flac_path.clone(),
+                    input_path,
                     flac_info,
                     targets,
                 });
             }
         }
 
-        for (src, rel) in &other_files {
+        for rel in &extra_files {
             for (_, out_dir) in &output_dirs {
                 extra_copies.push(ExtraCopyJob {
                     album_id,
-                    src: src.clone(),
+                    src: input_dir.join(rel),
                     dst: out_dir.join(rel),
                 });
             }
         }
 
         albums.push(AlbumPlan {
-            album_id,
             input_dir,
             output_dirs,
-            track_count: flac_files.len(),
         });
     }
 

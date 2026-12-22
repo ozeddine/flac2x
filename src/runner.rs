@@ -1,7 +1,7 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -9,7 +9,7 @@ use rayon::ThreadPoolBuilder;
 use rayon::prelude::*;
 
 use crate::ffmpeg::{FfmpegCaps, execute_track};
-use crate::planner::ExecutionPlan;
+use crate::planner::{ExecutionPlan, ExtraCopyJob};
 use crate::torrent::{TorrentOptions, create_torrent};
 
 #[derive(Debug, Clone)]
@@ -33,50 +33,71 @@ pub struct RunReport {
     pub errors: Vec<String>,
 }
 
+fn track_progress_bar(track_count: usize, quiet: bool) -> ProgressBar {
+    if quiet || track_count == 0 {
+        return ProgressBar::hidden();
+    }
+    ProgressBar::new(track_count as u64).with_style(
+        ProgressStyle::with_template(
+            "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {pos}/{len} tracks ({eta})",
+        )
+        .unwrap()
+        .progress_chars("=> "),
+    )
+}
+
+/// Copy one extra file (CoW reflink where supported). Returns false if it already existed.
+fn copy_extra(job: &ExtraCopyJob, overwrite: bool) -> Result<bool> {
+    if job.dst.exists() && !overwrite {
+        return Ok(false);
+    }
+    if let Some(parent) = job.dst.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    reflink_copy::reflink_or_copy(&job.src, &job.dst).with_context(|| {
+        format!(
+            "failed to copy {} -> {}",
+            job.src.display(),
+            job.dst.display()
+        )
+    })?;
+    Ok(true)
+}
+
 pub fn execute_plan(
     plan: &ExecutionPlan,
     caps: &FfmpegCaps,
     opts: &RunOptions,
 ) -> Result<RunReport> {
-    let jobs = opts.jobs.max(1);
     let pool = ThreadPoolBuilder::new()
-        .num_threads(jobs)
+        .num_threads(opts.jobs.max(1))
         .build()
         .context("failed to build rayon thread pool")?;
 
-    let album_failures: Vec<AtomicUsize> = (0..plan.albums.len())
-        .map(|_| AtomicUsize::new(0))
-        .collect();
+    let album_failed: Vec<AtomicBool> = plan.albums.iter().map(|_| false.into()).collect();
     let tracks_processed = AtomicUsize::new(0);
     let outputs_written = AtomicUsize::new(0);
     let tracks_failed = AtomicUsize::new(0);
     let extra_files_copied = AtomicUsize::new(0);
     let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-    let pb = if opts.quiet || plan.track_jobs.is_empty() {
-        ProgressBar::hidden()
-    } else {
-        let bar = ProgressBar::new(plan.track_jobs.len() as u64);
-        bar.set_style(
-            ProgressStyle::with_template(
-                "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {pos}/{len} tracks ({eta})",
-            )
-            .unwrap()
-            .progress_chars("=> "),
-        );
-        bar
+    let record_album_failure = |album_id: usize, message: String| {
+        album_failed[album_id].store(true, Ordering::Relaxed);
+        errors.lock().unwrap().push(message);
     };
+
+    let pb = track_progress_bar(plan.track_jobs.len(), opts.quiet);
 
     pool.install(|| {
         // 1. Create output album directories up front to avoid redundant mkdir races.
-        for album in &plan.albums {
+        for (album_id, album) in plan.albums.iter().enumerate() {
             for (_, out_dir) in &album.output_dirs {
                 if let Err(e) = fs::create_dir_all(out_dir) {
-                    album_failures[album.album_id].fetch_add(1, Ordering::Relaxed);
-                    errors
-                        .lock()
-                        .unwrap()
-                        .push(format!("failed to create {}: {e:#}", out_dir.display()));
+                    record_album_failure(
+                        album_id,
+                        format!("failed to create {}: {e:#}", out_dir.display()),
+                    );
                 }
             }
         }
@@ -96,57 +117,35 @@ pub fn execute_plan(
                 }
                 Err(e) => {
                     tracks_failed.fetch_add(1, Ordering::Relaxed);
-                    album_failures[job.album_id].fetch_add(1, Ordering::Relaxed);
-                    errors.lock().unwrap().push(format!("{e:#}"));
+                    record_album_failure(job.album_id, format!("{e:#}"));
                 }
             }
             pb.inc(1);
         });
         pb.finish_and_clear();
 
-        // 3. Copy extra files concurrently using CoW reflinks where supported.
-        plan.extra_copies.par_iter().for_each(|copy_job| {
-            if copy_job.dst.exists() && !opts.overwrite {
-                return;
-            }
-            if let Some(parent) = copy_job.dst.parent()
-                && let Err(e) = fs::create_dir_all(parent)
-            {
-                album_failures[copy_job.album_id].fetch_add(1, Ordering::Relaxed);
-                errors
-                    .lock()
-                    .unwrap()
-                    .push(format!("failed to create {}: {e:#}", parent.display()));
-                return;
-            }
-            match reflink_copy::reflink_or_copy(&copy_job.src, &copy_job.dst) {
-                Ok(_) => {
+        // 3. Copy extra files concurrently.
+        plan.extra_copies
+            .par_iter()
+            .for_each(|job| match copy_extra(job, opts.overwrite) {
+                Ok(true) => {
                     extra_files_copied.fetch_add(1, Ordering::Relaxed);
                 }
-                Err(e) => {
-                    album_failures[copy_job.album_id].fetch_add(1, Ordering::Relaxed);
-                    errors.lock().unwrap().push(format!(
-                        "failed to copy {} -> {}: {e:#}",
-                        copy_job.src.display(),
-                        copy_job.dst.display()
-                    ));
-                }
-            }
-        });
+                Ok(false) => {}
+                Err(e) => record_album_failure(job.album_id, format!("{e:#}")),
+            });
     });
 
     // 4. Build .torrent files for every succeeded album (each torrent hashes pieces in parallel).
-    let mut torrents_created = 0usize;
-    if let Some(ref t_opts) = opts.torrent_opts {
-        let mut targets_to_torrent: Vec<PathBuf> = Vec::new();
-        for album in &plan.albums {
+    let mut torrents_created = 0;
+    if let Some(t_opts) = &opts.torrent_opts {
+        let mut targets_to_torrent: Vec<&Path> = Vec::new();
+        for (album, failed) in plan.albums.iter().zip(&album_failed) {
             if opts.original_torrent {
-                targets_to_torrent.push(album.input_dir.clone());
+                targets_to_torrent.push(&album.input_dir);
             }
-            if album_failures[album.album_id].load(Ordering::Relaxed) == 0 {
-                for (_, out_dir) in &album.output_dirs {
-                    targets_to_torrent.push(out_dir.clone());
-                }
+            if !failed.load(Ordering::Relaxed) {
+                targets_to_torrent.extend(album.output_dirs.iter().map(|(_, dir)| dir.as_path()));
             }
         }
 
@@ -156,7 +155,7 @@ pub fn execute_plan(
                     continue;
                 };
                 let torrent_path = opts.torrent_dir.join(format!("{base}.torrent"));
-                match create_torrent(&target_dir, &torrent_path, t_opts) {
+                match create_torrent(target_dir, &torrent_path, t_opts) {
                     Ok(summary) => {
                         torrents_created += 1;
                         if opts.verbose {
