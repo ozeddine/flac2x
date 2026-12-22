@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Refuse to run when two outputs would share a folder, such as same-named albums or a `dir_template` without `{format}`. Previously files could be lost.
 - Refuse to run when two torrents would have the same file name. Previously one silently replaced the other.
 - Don't copy an extra file over a transcoded track of the same name, such as an `01.mp3` next to `01.flac`.
+- `--overwrite` now replaces existing extra files instead of failing with "File exists". Extra files are also written atomically.
 
 ## [0.1.0] - 2026-12-02
 

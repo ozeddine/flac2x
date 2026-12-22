@@ -27,9 +27,7 @@ The only external program required is
 Each source file is decoded once, with all requested formats encoded in the same
 .B ffmpeg
 run.
-Audio and
-.I .torrent
-files are written to a temporary file and then renamed.
+Files are written to a temporary file and then renamed.
 Copies use copy-on-write reflinks where the filesystem supports them.
 Existing output files are skipped unless
 .B \-\-overwrite

@@ -9,6 +9,7 @@ use rayon::ThreadPoolBuilder;
 use rayon::prelude::*;
 
 use crate::ffmpeg::{FfmpegCaps, execute_track};
+use crate::fsutil::copy_atomically;
 use crate::planner::{ExecutionPlan, ExtraCopyJob};
 use crate::torrent::{TorrentOptions, create_torrent};
 
@@ -55,13 +56,7 @@ fn copy_extra(job: &ExtraCopyJob, overwrite: bool) -> Result<bool> {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    reflink_copy::reflink_or_copy(&job.src, &job.dst).with_context(|| {
-        format!(
-            "failed to copy {} -> {}",
-            job.src.display(),
-            job.dst.display()
-        )
-    })?;
+    copy_atomically(&job.src, &job.dst)?;
     Ok(true)
 }
 

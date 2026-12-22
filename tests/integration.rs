@@ -400,3 +400,27 @@ fn extra_files_never_replace_transcoded_tracks() {
     let (_, tags) = ffprobe_tags_and_rate(&out_dir.join("Album [V0]/01.mp3"));
     assert!(tags.contains("Song"));
 }
+
+#[test]
+fn overwrite_replaces_existing_extra_files() {
+    let tmp = TempDir::new().unwrap();
+    let album = tmp.path().join("Album");
+    fs::create_dir_all(&album).unwrap();
+    generate_flac(&album.join("01.flac"), 44_100, "s16", "Song", "Artist");
+    let cover = album.join("cover.jpg");
+    let out_dir = tmp.path().join("out");
+    let out = out_dir.to_str().unwrap();
+    let copied = out_dir.join("Album [V0]/cover.jpg");
+
+    fs::write(&cover, b"old").unwrap();
+    run_flac2x(&["-f", "v0", "-o", out], &[&album]);
+    fs::write(&cover, b"new").unwrap();
+
+    run_flac2x(&["-f", "v0", "-o", out], &[&album]);
+    assert_eq!(fs::read(&copied).unwrap(), b"old", "kept without -w");
+
+    let tracker = "https://tracker.invalid/announce";
+    run_flac2x(&["-f", "v0", "-w", "-t", tracker, "-o", out], &[&album]);
+    assert_eq!(fs::read(&copied).unwrap(), b"new", "replaced with -w");
+    assert!(out_dir.join("Album [V0].torrent").exists());
+}

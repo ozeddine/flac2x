@@ -15,7 +15,7 @@ It ships as a single ~1.5 MB binary and needs only `ffmpeg` at runtime (no `flac
 - **Hi-res downsampling**: `flac16` converts sources above 16-bit or 48 kHz to 16-bit, taking 96/192 kHz to 48 kHz and 88.2/176.4 kHz to 44.1 kHz, with selectable dithering. Files already at 16-bit and 48 kHz or below are copied without re-encoding. `--force-44k` always targets 44.1 kHz.
 - **Torrent creation**: optional, for any tracker, with parallel piece hashing, multiple trackers, and private/source flags.
 - **TOML configuration**: custom encoder presets, folder naming templates, and named tracker profiles.
-- **Safe writes**: audio and `.torrent` files are written to a temporary file and then renamed. Copies use reflinks where the filesystem supports them (e.g. APFS, Btrfs).
+- **Safe writes**: files are written to a temporary file and then renamed. Copies use reflinks where the filesystem supports them (e.g. APFS, Btrfs).
 
 ## Performance
 
