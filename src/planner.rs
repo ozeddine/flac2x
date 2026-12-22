@@ -126,9 +126,20 @@ fn scan_album(input_dir: &Path, copy_filter: &CopyFilter) -> Result<(Vec<PathBuf
     Ok((flac_files, extra_files))
 }
 
-/// Refuse plans that would write into an album being read, which could overwrite its FLACs.
+/// Key for comparing planned paths; macOS and Windows filesystems usually ignore case.
+fn path_key(path: &Path) -> PathBuf {
+    if cfg!(any(target_os = "macos", windows)) {
+        path.to_string_lossy().to_lowercase().into()
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Refuse plans that would write into an album being read, which could overwrite its FLACs,
+/// or that would write two outputs into the same folder.
 fn check_output_dirs(albums: &[AlbumPlan]) -> Result<()> {
     let input_dirs: HashSet<&Path> = albums.iter().map(|a| a.input_dir.as_path()).collect();
+    let mut seen = HashSet::new();
     for (format, out_dir) in albums.iter().flat_map(|a| &a.output_dirs) {
         // Input dirs are canonical, and an output dir that doesn't exist yet can't be one of them.
         if let Ok(resolved) = out_dir.canonicalize()
@@ -137,6 +148,13 @@ fn check_output_dirs(albums: &[AlbumPlan]) -> Result<()> {
             bail!(
                 "output folder for `{format}` is also an input folder: {} (use a different --output or dir_template)",
                 resolved.display()
+            );
+        }
+        if !seen.insert(path_key(out_dir)) {
+            bail!(
+                "more than one output would be written to {} (run same-named albums separately with \
+                 different --output folders, and include {{format}} in dir_template)",
+                out_dir.display()
             );
         }
     }

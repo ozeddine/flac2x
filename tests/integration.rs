@@ -340,3 +340,27 @@ fn refuses_to_write_into_an_input_folder() {
     assert!(stderr.contains("is also an input folder"), "{stderr}");
     assert!(fs::read(&track).unwrap() == original, "source was modified");
 }
+
+#[test]
+fn refuses_outputs_that_share_a_folder() {
+    let tmp = TempDir::new().unwrap();
+    let first = tmp.path().join("a/Greatest Hits");
+    let second = tmp.path().join("b/Greatest Hits");
+    for album in [&first, &second] {
+        fs::create_dir_all(album).unwrap();
+        generate_flac(&album.join("01.flac"), 44_100, "s16", "Song", "Artist");
+    }
+    let out_dir = tmp.path().join("out");
+    let out = out_dir.to_str().unwrap();
+
+    let stderr = run_flac2x_err(&["-f", "flac16", "-o", out], &[&first, &second]);
+    assert!(stderr.contains("more than one output"), "{stderr}");
+
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(&cfg_path, "[defaults]\ndir_template = \"{name}-x\"\n").unwrap();
+    let cfg = cfg_path.to_str().unwrap();
+    let stderr = run_flac2x_err(&["--config", cfg, "-f", "v0,320", "-o", out], &[&first]);
+    assert!(stderr.contains("more than one output"), "{stderr}");
+
+    assert!(!out_dir.exists(), "nothing should be written");
+}
