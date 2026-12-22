@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,6 +7,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::Preset;
 use crate::flac::{DownsampleOpts, FlacInfo, ResamplePlan, plan_resample};
+use crate::fsutil::{copy_atomically, temp_output_path};
 
 #[derive(Debug, Clone)]
 pub struct FfmpegCaps {
@@ -40,18 +40,13 @@ impl FfmpegCaps {
             .context("failed to query `ffmpeg -encoders`")?;
 
         let enc_stdout = String::from_utf8_lossy(&enc_out.stdout);
-        let mut encoders = HashSet::new();
-        for line in enc_stdout.lines() {
-            // Encoder lines start with 6 flag chars, e.g. " A....D libmp3lame ..."
-            let trimmed = line.trim_start();
-            if trimmed.starts_with('A') {
-                let mut parts = trimmed.split_whitespace();
-                let _flags = parts.next();
-                if let Some(name) = parts.next() {
-                    encoders.insert(name.to_string());
-                }
-            }
-        }
+        // Audio encoder lines start with 6 flag chars, e.g. " A....D libmp3lame ..."
+        let encoders = enc_stdout
+            .lines()
+            .filter(|line| line.trim_start().starts_with('A'))
+            .filter_map(|line| line.split_whitespace().nth(1))
+            .map(String::from)
+            .collect();
 
         Ok(Self {
             version_line,
@@ -64,22 +59,21 @@ impl FfmpegCaps {
     /// and verify that the local `ffmpeg` build supports it.
     pub fn resolve_codec<'a>(&self, codec: &'a str) -> Result<&'a str> {
         if codec == "auto_aac" {
-            for candidate in ["aac_at", "libfdk_aac", "aac"] {
-                if self.encoders.contains(candidate) {
-                    return Ok(candidate);
-                }
-            }
-            bail!("no AAC encoder found in local ffmpeg build (tried aac_at, libfdk_aac, aac)");
+            return ["aac_at", "libfdk_aac", "aac"]
+                .into_iter()
+                .find(|c| self.encoders.contains(*c))
+                .context(
+                    "no AAC encoder found in local ffmpeg build (tried aac_at, libfdk_aac, aac)",
+                );
         }
 
-        if self.encoders.contains(codec) {
-            Ok(codec)
-        } else {
+        if !self.encoders.contains(codec) {
             bail!(
                 "ffmpeg encoder `{codec}` is not available in your local ffmpeg build ({})",
                 self.version_line
             );
         }
+        Ok(codec)
     }
 
     pub fn resampler_name(&self) -> &'static str {
@@ -122,53 +116,32 @@ impl TrackOutputTarget {
     }
 }
 
-pub fn build_aresample_filter(plan: &ResamplePlan, caps: &FfmpegCaps) -> Option<String> {
+fn build_aresample_filter(plan: &ResamplePlan, caps: &FfmpegCaps) -> Option<String> {
     if plan.is_noop() {
         return None;
     }
 
-    let mut parts = Vec::new();
-    if caps.has_soxr {
-        parts.push("resampler=soxr".to_string());
-        parts.push("precision=28".to_string());
+    let mut filter = String::from(if caps.has_soxr {
+        "aresample=resampler=soxr:precision=28"
     } else {
-        parts.push("resampler=swr".to_string());
-        parts.push("filter_type=kaiser".to_string());
-        parts.push("kaiser_beta=12".to_string());
-        parts.push("filter_size=64".to_string());
-        parts.push("exact_rational=1".to_string());
-    }
-
+        "aresample=resampler=swr:filter_type=kaiser:kaiser_beta=12:filter_size=64:exact_rational=1"
+    });
     if let Some(sr) = plan.target_sample_rate {
-        parts.push(format!("osr={sr}"));
+        filter.push_str(&format!(":osr={sr}"));
     }
     if plan.target_bit_depth == Some(16) {
-        parts.push("osf=s16".to_string());
+        filter.push_str(":osf=s16");
     }
     if let Some(dither) = plan.dither.as_ffmpeg_str() {
-        parts.push(format!("dither_method={dither}"));
+        filter.push_str(&format!(":dither_method={dither}"));
     }
-
-    Some(format!("aresample={}", parts.join(":")))
+    Some(filter)
 }
 
-fn temp_output_path(final_path: &Path) -> PathBuf {
-    let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = final_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("out");
-    let ext = final_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("tmp");
-    parent.join(format!(".{stem}.flac2x.tmp.{ext}"))
-}
-
-/// Format an argv slice for `--verbose` diagnostics.
-pub fn format_command_args(args: &[OsString]) -> String {
+/// Format an `ffmpeg` command line for `--verbose` diagnostics.
+fn format_command(cmd: &Command) -> String {
     let mut s = String::from("ffmpeg");
-    for arg in args {
+    for arg in cmd.get_args() {
         s.push(' ');
         let a = arg.to_string_lossy();
         if a.contains(' ') || a.contains('\'') || a.contains('"') || a.contains('$') {
@@ -180,6 +153,46 @@ pub fn format_command_args(args: &[OsString]) -> String {
         }
     }
     s
+}
+
+/// Build the single-pass `ffmpeg` command that encodes `input` to every target's temp path.
+fn build_encode_command(
+    input: &Path,
+    encode_targets: &[(&TrackOutputTarget, PathBuf)],
+    caps: &FfmpegCaps,
+) -> Result<Command> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"])
+        .arg(input);
+
+    for (target, tmp_path) in encode_targets {
+        let preset = &target.preset;
+        let codec = caps.resolve_codec(&preset.codec)?;
+
+        cmd.args(["-map", "0:a:0"]);
+        if preset.copy_artwork {
+            cmd.args(["-map", "0:v?", "-c:v", "copy"]);
+            cmd.args(["-disposition:v", "attached_pic"]);
+        } else {
+            cmd.arg("-vn");
+        }
+
+        cmd.args(["-map_metadata", "0"]);
+        if preset.id3v2_v3 {
+            cmd.args(["-id3v2_version", "3"]);
+        }
+
+        if let Some(filter) = build_aresample_filter(&target.resample, caps) {
+            cmd.args(["-af", &filter]);
+        }
+        if target.resample.target_bit_depth == Some(16) && codec == "flac" {
+            cmd.args(["-sample_fmt", "s16"]);
+        }
+
+        cmd.args(["-c:a", codec]).args(&preset.args).arg(tmp_path);
+    }
+
+    Ok(cmd)
 }
 
 /// Transcode a single input FLAC into all requested `targets` in one single-pass `ffmpeg` invocation
@@ -204,26 +217,10 @@ pub fn execute_track(
         }
 
         if target.direct_copy {
-            let tmp = temp_output_path(&target.final_path);
-            let _ = fs::remove_file(&tmp);
-            reflink_copy::reflink_or_copy(input, &tmp).with_context(|| {
-                format!(
-                    "failed to copy {} -> {}",
-                    input.display(),
-                    target.final_path.display()
-                )
-            })?;
-            fs::rename(&tmp, &target.final_path).with_context(|| {
-                format!(
-                    "failed to finalize {} -> {}",
-                    tmp.display(),
-                    target.final_path.display()
-                )
-            })?;
+            copy_atomically(input, &target.final_path)?;
             produced += 1;
         } else {
-            let tmp = temp_output_path(&target.final_path);
-            encode_targets.push((target, tmp));
+            encode_targets.push((target, temp_output_path(&target.final_path)));
         }
     }
 
@@ -231,67 +228,12 @@ pub fn execute_track(
         return Ok(produced);
     }
 
-    let mut args: Vec<OsString> = vec![
-        "-hide_banner".into(),
-        "-nostdin".into(),
-        "-loglevel".into(),
-        "error".into(),
-        "-y".into(),
-        "-i".into(),
-        input.as_os_str().to_os_string(),
-    ];
-
-    for (target, tmp_path) in &encode_targets {
-        let resolved_codec = caps.resolve_codec(&target.preset.codec)?;
-
-        args.push("-map".into());
-        args.push("0:a:0".into());
-
-        if target.preset.copy_artwork {
-            args.push("-map".into());
-            args.push("0:v?".into());
-            args.push("-c:v".into());
-            args.push("copy".into());
-            args.push("-disposition:v".into());
-            args.push("attached_pic".into());
-        } else {
-            args.push("-vn".into());
-        }
-
-        args.push("-map_metadata".into());
-        args.push("0".into());
-
-        if target.preset.id3v2_v3 {
-            args.push("-id3v2_version".into());
-            args.push("3".into());
-        }
-
-        if let Some(af) = build_aresample_filter(&target.resample, caps) {
-            args.push("-af".into());
-            args.push(af.into());
-        }
-
-        if target.resample.target_bit_depth == Some(16) && resolved_codec == "flac" {
-            args.push("-sample_fmt".into());
-            args.push("s16".into());
-        }
-
-        args.push("-c:a".into());
-        args.push(resolved_codec.into());
-
-        for extra in &target.preset.args {
-            args.push(extra.into());
-        }
-
-        args.push(tmp_path.as_os_str().to_os_string());
-    }
-
+    let mut cmd = build_encode_command(input, &encode_targets, caps)?;
     if verbose {
-        eprintln!("{}", format_command_args(&args));
+        eprintln!("{}", format_command(&cmd));
     }
 
-    let output = Command::new("ffmpeg")
-        .args(&args)
+    let output = cmd
         .output()
         .with_context(|| format!("failed to spawn ffmpeg for {}", input.display()))?;
 
@@ -328,14 +270,12 @@ mod tests {
     use crate::cli::DitherMethod;
 
     fn mock_caps(has_soxr: bool) -> FfmpegCaps {
-        let mut encoders = HashSet::new();
-        for e in ["libmp3lame", "libopus", "aac_at", "aac", "alac", "flac"] {
-            encoders.insert(e.to_string());
-        }
         FfmpegCaps {
             version_line: "ffmpeg mock".to_string(),
             has_soxr,
-            encoders,
+            encoders: ["libmp3lame", "libopus", "aac_at", "aac", "alac", "flac"]
+                .map(String::from)
+                .into(),
         }
     }
 
@@ -357,17 +297,14 @@ mod tests {
             dither: DitherMethod::Triangular,
         };
 
-        let f_soxr = build_aresample_filter(&plan, &mock_caps(true)).unwrap();
-        assert!(f_soxr.contains("resampler=soxr"));
-        assert!(f_soxr.contains("osr=48000"));
-        assert!(f_soxr.contains("osf=s16"));
-        assert!(f_soxr.contains("dither_method=triangular"));
-
-        let f_swr = build_aresample_filter(&plan, &mock_caps(false)).unwrap();
-        assert!(f_swr.contains("resampler=swr"));
-        assert!(f_swr.contains("filter_type=kaiser"));
-        assert!(f_swr.contains("osr=48000"));
-        assert!(f_swr.contains("osf=s16"));
-        assert!(f_swr.contains("dither_method=triangular"));
+        assert_eq!(
+            build_aresample_filter(&plan, &mock_caps(true)).unwrap(),
+            "aresample=resampler=soxr:precision=28:osr=48000:osf=s16:dither_method=triangular"
+        );
+        assert_eq!(
+            build_aresample_filter(&plan, &mock_caps(false)).unwrap(),
+            "aresample=resampler=swr:filter_type=kaiser:kaiser_beta=12:filter_size=64\
+             :exact_rational=1:osr=48000:osf=s16:dither_method=triangular"
+        );
     }
 }

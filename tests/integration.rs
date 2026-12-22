@@ -7,6 +7,31 @@ use flac2x::torrent::{BValue, bencode_decode};
 use sha1::{Digest, Sha1};
 use tempfile::TempDir;
 
+fn run_flac2x(args: &[&str], inputs: &[&Path]) {
+    let output = Command::new(env!("CARGO_BIN_EXE_flac2x"))
+        .args(args)
+        .args(inputs)
+        .output()
+        .expect("failed to execute flac2x binary");
+    assert!(
+        output.status.success(),
+        "flac2x failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Run flac2x expecting it to fail, and return its stderr.
+fn run_flac2x_err(args: &[&str], inputs: &[&Path]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_flac2x"))
+        .args(args)
+        .args(inputs)
+        .output()
+        .expect("failed to execute flac2x binary");
+    assert!(!output.status.success(), "flac2x unexpectedly succeeded");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
 fn generate_flac(path: &Path, sample_rate: u32, sample_fmt: &str, title: &str, artist: &str) {
     let status = Command::new("ffmpeg")
         .args([
@@ -156,9 +181,8 @@ fn end_to_end_multi_format_transcode_downsample_and_torrent() {
     assert_eq!(hr_info.sample_rate, 96_000);
     assert_eq!(hr_info.bits_per_sample, 24);
 
-    let bin = env!("CARGO_BIN_EXE_flac2x");
-    let output = Command::new(bin)
-        .args([
+    run_flac2x(
+        &[
             "-f",
             "v0,320,opus,aac,alac,flac16",
             "-o",
@@ -174,17 +198,8 @@ fn end_to_end_multi_format_transcode_downsample_and_torrent() {
             "--no-dots",
             "--original",
             "--quiet",
-        ])
-        .arg(&cd_album)
-        .arg(&hires_album)
-        .output()
-        .expect("failed to execute flac2x binary");
-
-    assert!(
-        output.status.success(),
-        "flac2x failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        ],
+        &[&cd_album, &hires_album],
     );
 
     // 1. Verify CD album outputs, extra-file filters, and byte-exact direct copy for flac16.
@@ -215,19 +230,18 @@ fn end_to_end_multi_format_transcode_downsample_and_torrent() {
     assert!(v0_tags.contains("HiRes Song"));
     assert!(v0_tags.contains("HiRes Artist"));
 
-    let (_opus_sr, opus_tags) = ffprobe_tags_and_rate(
-        &out_dir.join("Artist - CD Album [Opus]/01 - $100% 'Test' Track.opus"),
-    );
-    assert!(opus_tags.contains("CD Song"));
-
-    let (_aac_sr, aac_tags) =
-        ffprobe_tags_and_rate(&out_dir.join("Artist - CD Album [AAC]/01 - $100% 'Test' Track.m4a"));
-    assert!(aac_tags.contains("CD Song"));
-
-    let (_alac_sr, alac_tags) = ffprobe_tags_and_rate(
-        &out_dir.join("Artist - CD Album [ALAC]/01 - $100% 'Test' Track.m4a"),
-    );
-    assert!(alac_tags.contains("CD Song"));
+    for (label, ext) in [
+        ("320", "mp3"),
+        ("Opus", "opus"),
+        ("AAC", "m4a"),
+        ("ALAC", "m4a"),
+    ] {
+        let path = out_dir.join(format!(
+            "Artist - CD Album [{label}]/01 - $100% 'Test' Track.{ext}"
+        ));
+        let (_, tags) = ffprobe_tags_and_rate(&path);
+        assert!(tags.contains("CD Song"), "missing title tag in {label}");
+    }
 
     // 3. Verify torrents for transcoded outputs and original FLAC dirs.
     verify_torrent_file(
@@ -279,9 +293,8 @@ source = "CUSTOM"
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_flac2x");
-    let output = Command::new(bin)
-        .args([
+    run_flac2x(
+        &[
             "--config",
             cfg_path.to_str().unwrap(),
             "-f",
@@ -294,15 +307,8 @@ source = "CUSTOM"
             "-o",
             out_dir.to_str().unwrap(),
             "--quiet",
-        ])
-        .arg(&album)
-        .output()
-        .expect("run flac2x");
-
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+        ],
+        &[&album],
     );
 
     let f16 = out_dir.join("Solo - HiRes (FLAC-16)/01.flac");
@@ -316,4 +322,105 @@ source = "CUSTOM"
         &out_dir.join("Solo - HiRes (Opus-128)"),
         "CUSTOM",
     );
+}
+
+#[test]
+fn refuses_to_write_into_an_input_folder() {
+    let tmp = TempDir::new().unwrap();
+    // The `flac` preset's label is "FLAC", so this album's output folder has the same name.
+    let album = tmp.path().join("Album [FLAC]");
+    fs::create_dir_all(&album).unwrap();
+    let track = album.join("01.flac");
+    generate_flac(&track, 96_000, "s32", "Source", "Artist");
+    let original = fs::read(&track).unwrap();
+
+    let out = tmp.path().to_str().unwrap();
+    let stderr = run_flac2x_err(&["-f", "flac", "--downsample", "-w", "-o", out], &[&album]);
+
+    assert!(stderr.contains("is also an input folder"), "{stderr}");
+    assert!(fs::read(&track).unwrap() == original, "source was modified");
+}
+
+#[test]
+fn refuses_outputs_that_share_a_folder() {
+    let tmp = TempDir::new().unwrap();
+    let first = tmp.path().join("a/Greatest Hits");
+    let second = tmp.path().join("b/Greatest Hits");
+    for album in [&first, &second] {
+        fs::create_dir_all(album).unwrap();
+        generate_flac(&album.join("01.flac"), 44_100, "s16", "Song", "Artist");
+    }
+    let out_dir = tmp.path().join("out");
+    let out = out_dir.to_str().unwrap();
+
+    let stderr = run_flac2x_err(&["-f", "flac16", "-o", out], &[&first, &second]);
+    assert!(stderr.contains("more than one output"), "{stderr}");
+
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(&cfg_path, "[defaults]\ndir_template = \"{name}-x\"\n").unwrap();
+    let cfg = cfg_path.to_str().unwrap();
+    let stderr = run_flac2x_err(&["--config", cfg, "-f", "v0,320", "-o", out], &[&first]);
+    assert!(stderr.contains("more than one output"), "{stderr}");
+
+    assert!(!out_dir.exists(), "nothing should be written");
+}
+
+#[test]
+fn refuses_torrents_that_share_a_name() {
+    let tmp = TempDir::new().unwrap();
+    let album = tmp.path().join("Album [FLAC]");
+    fs::create_dir_all(&album).unwrap();
+    generate_flac(&album.join("01.flac"), 44_100, "s16", "Song", "Artist");
+    let out_dir = tmp.path().join("out");
+    let out = out_dir.to_str().unwrap();
+
+    // The original and the `flac` output are both called "Album [FLAC]".
+    let args = ["-f", "flac", "--original", "-o", out];
+    let tracker = ["-t", "https://tracker.invalid/announce"];
+    let stderr = run_flac2x_err(&[&args[..], &tracker].concat(), &[&album]);
+    assert!(stderr.contains("more than one torrent"), "{stderr}");
+    assert!(!out_dir.exists(), "nothing should be written");
+
+    // Without a tracker no torrents are created, so there is no conflict.
+    run_flac2x(&args, &[&album]);
+}
+
+#[test]
+fn extra_files_never_replace_transcoded_tracks() {
+    let tmp = TempDir::new().unwrap();
+    let album = tmp.path().join("Album");
+    fs::create_dir_all(&album).unwrap();
+    generate_flac(&album.join("01.flac"), 44_100, "s16", "Song", "Artist");
+    fs::write(album.join("01.mp3"), b"old mp3").unwrap();
+    let out_dir = tmp.path().join("out");
+
+    let args = ["-f", "v0", "-w", "-o", out_dir.to_str().unwrap()];
+    run_flac2x(&args, &[&album]);
+
+    let (_, tags) = ffprobe_tags_and_rate(&out_dir.join("Album [V0]/01.mp3"));
+    assert!(tags.contains("Song"));
+}
+
+#[test]
+fn overwrite_replaces_existing_extra_files() {
+    let tmp = TempDir::new().unwrap();
+    let album = tmp.path().join("Album");
+    fs::create_dir_all(&album).unwrap();
+    generate_flac(&album.join("01.flac"), 44_100, "s16", "Song", "Artist");
+    let cover = album.join("cover.jpg");
+    let out_dir = tmp.path().join("out");
+    let out = out_dir.to_str().unwrap();
+    let copied = out_dir.join("Album [V0]/cover.jpg");
+
+    fs::write(&cover, b"old").unwrap();
+    run_flac2x(&["-f", "v0", "-o", out], &[&album]);
+    fs::write(&cover, b"new").unwrap();
+
+    run_flac2x(&["-f", "v0", "-o", out], &[&album]);
+    assert_eq!(fs::read(&copied).unwrap(), b"old", "kept without -w");
+
+    let tracker = "https://tracker.invalid/announce";
+    run_flac2x(&["-f", "v0", "-w", "-t", tracker, "-o", out], &[&album]);
+    assert_eq!(fs::read(&copied).unwrap(), b"new", "replaced with -w");
+    assert!(out_dir.join("Album [V0].torrent").exists());
 }

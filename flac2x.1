@@ -22,19 +22,16 @@ optionally copies accompanying non-audio files, and optionally creates
 .I .torrent
 files for the results.
 .PP
-Unlike legacy shell-piped transcoders,
-.B flac2x
-requires only
-.BR ffmpeg (1)
-externally.
-It parses FLAC
-.B STREAMINFO
-headers natively to detect sample rate and bit depth, decodes each source FLAC
-once per track while fanning out to all requested output formats in a single
+The only external program required is
+.BR ffmpeg (1).
+Each source file is decoded once, with all requested formats encoded in the same
 .B ffmpeg
-pass, writes atomically via temporary files, copies extra files using
-copy-on-write reflinks where supported, and hashes BitTorrent pieces in parallel
-in pure Rust.
+run.
+Files are written to a temporary file and then renamed.
+Copies use copy-on-write reflinks where the filesystem supports them.
+Existing output files are skipped unless
+.B \-\-overwrite
+is given.
 .SH OPTIONS
 .SS Format & Output
 .TP
@@ -68,7 +65,7 @@ Defaults to
 .BR \-\-output .
 .TP
 .BI \-j\  N \fR,\ \fB\-\-jobs\  N
-Number of parallel worker threads across the global work-stealing pool.
+Number of parallel worker threads.
 Defaults to the logical CPU count.
 .TP
 .BR \-w \fR,\ \fB\-\-overwrite
@@ -78,12 +75,13 @@ Overwrite existing transcoded audio files, copied extra files, or config files
 .SS Hi-Res Downsampling & Dithering
 .TP
 .B \-\-downsample
-Enable smart hi-res downsampling and dithering for the
+Enable hi-res downsampling and dithering for the
 .B flac
 preset.
 Always enabled for
 .BR flac16 .
-Files already at 16-bit and <= 48 kHz are copied directly without re-encoding.
+See
+.BR DOWNSAMPLING .
 .TP
 .B \-\-force\-44k
 Force 44.1 kHz output when downsampling instead of integer-multiple 48 kHz for
@@ -103,6 +101,10 @@ and
 .TP
 .B \-\-no\-other
 Do not copy non-audio files (artwork, logs, cues, scans, etc.).
+.I *.m3u
+and
+.I *.m3u8
+playlists are never copied.
 .TP
 .B \-\-no\-log
 Do not copy
@@ -117,8 +119,12 @@ files.
 .B \-\-no\-dots
 Do not copy hidden dotfiles or dot-directories (e.g.
 .IR .DS_Store ).
-Enabled by default in configuration.
-.SS BitTorrent Creation (Tracker-Agnostic)
+This is the default; set
+.B skip_dots = false
+in
+.I config.toml
+to copy them.
+.SS BitTorrent Creation
 .TP
 .BI \-t\  URL \fR,\ \fB\-\-tracker\  URL
 Tracker announce URL.
@@ -166,6 +172,9 @@ files.
 Also create a
 .I .torrent
 for each original input FLAC directory.
+Requires a tracker or tracker profile.
+May be used without
+.BR \-\-format .
 .TP
 .B \-\-no\-torrent
 Disable torrent creation even when a tracker or tracker profile is specified.
@@ -180,9 +189,11 @@ files instead of exiting with an error.
 Load configuration from an explicit TOML file instead of the default path.
 .TP
 .B \-\-init\-config
-Write a documented starter
+Write a commented starter
 .I config.toml
-to the default configuration path and exit.
+to the default configuration path, or to the
+.B \-\-config
+path if given, and exit.
 .TP
 .B \-\-list\-presets
 Display detected
@@ -194,8 +205,8 @@ or Kaiser
 available presets with their resolved codecs, and configured tracker profiles.
 .TP
 .B \-\-dry\-run
-Print planned output directories, per-track resampling/copy decisions, and
-torrent paths without modifying any files.
+Print planned output directories, per-track resampling/copy decisions, and the
+torrent output directory without modifying any files.
 .TP
 .BR \-v \fR,\ \fB\-\-verbose
 Print executed
@@ -210,7 +221,7 @@ Print usage summary and exit.
 .TP
 .BR \-V \fR,\ \fB\-\-version
 Print version information and exit.
-.SH SMART DOWNSAMPLING
+.SH DOWNSAMPLING
 When targeting 16-bit lossless output
 .RB ( flac16 ,
 or
@@ -218,24 +229,29 @@ or
 with
 .BR \-\-downsample ):
 .IP \(bu 2
-Sources already at 16-bit and <= 48 kHz (unless
+Sources already at 16-bit and <= 48 kHz are not resampled, unless
 .B \-\-force\-44k
-is set on 48 kHz audio) are copied directly via reflink without re-encoding.
+is set and the source is not 44.1 kHz.
+.B flac16
+copies them without re-encoding;
+.B flac
+re-encodes them.
 .IP \(bu 2
-Sources at 96 kHz or 192 kHz downsample by exact integer division to 48 kHz (or
+Sources at 96 kHz or 192 kHz downsample to 48 kHz (or
 44.1 kHz with
 .BR \-\-force\-44k ).
 .IP \(bu 2
-Sources at 88.2 kHz or 176.4 kHz downsample by integer division to 44.1 kHz.
+Sources at 88.2 kHz or 176.4 kHz downsample to 44.1 kHz.
 .IP \(bu 2
 Lossy targets
 .RB ( v0 ,
 .BR 320 ,
 .BR v2 ,
+.BR v8 ,
 .BR opus ,
 .BR aac )
-receive full bit-depth precision without unnecessary 16-bit truncation and only
-resample when the source exceeds the codec's maximum supported sample rate.
+are not reduced to 16-bit first and are only resampled when the source exceeds
+the codec's maximum supported sample rate.
 .SH CONFIGURATION
 By default,
 .B flac2x
@@ -267,7 +283,7 @@ flac2x \-f v0,opus \-o ~/Music/Transcodes "Artist \- Album [FLAC]"
 .fi
 .RE
 .PP
-Smart-downsample a 24-bit/96 kHz FLAC album to 16-bit/48 kHz FLAC and MP3 V0:
+Downsample a 24-bit/96 kHz FLAC album to 16-bit/48 kHz FLAC and MP3 V0:
 .PP
 .RS
 .nf
@@ -275,7 +291,7 @@ flac2x \-f flac16,v0 \-o ~/out "Artist \- Album [24\-96 FLAC]"
 .fi
 .RE
 .PP
-Force 44.1 kHz CD sample rate with Shibata noise-shaped dithering:
+Force 44.1 kHz with Shibata dithering:
 .PP
 .RS
 .nf
@@ -283,7 +299,7 @@ flac2x \-f flac16 \-\-force\-44k \-\-dither shibata \-o ~/out "Album [24\-96 FLA
 .fi
 .RE
 .PP
-Transcode and build private torrents for any tracker:
+Transcode and build private torrents:
 .PP
 .RS
 .nf
@@ -296,8 +312,12 @@ flac2x \-f v0,320 \-o ~/tor \-t "https://tracker.example/announce" \-\-private \
 All tracks, extra copies, and requested torrents completed successfully.
 .TP
 .B 1
-One or more tracks, configuration checks, or torrents failed.
-Torrents are never generated for albums with failed tracks.
+One or more tracks, extra copies, configuration checks, or torrents failed.
+No torrents are created for the transcoded output of an album with failures;
+.B \-\-original
+torrents are still created.
+.TP
+.B 2
+Invalid command-line usage.
 .SH SEE ALSO
-.BR ffmpeg (1),
-.BR ffprobe (1)
+.BR ffmpeg (1)
